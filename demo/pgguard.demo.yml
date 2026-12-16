@@ -1,0 +1,46 @@
+# Demo settings: everything is fast so you can watch a few cycles in minutes.
+# A real setup would back up daily and keep weeks or months.
+
+source:
+  host: source-db
+  user: postgres
+  password_env: SOURCE_PASSWORD
+  databases: [shop, analytics]
+
+backup:
+  storage: /var/lib/pgguard/backups
+  min_free_space_gb: 0.5
+
+retention:
+  keep_last: 5      # with backups every 2 minutes, keep the 5 newest
+  daily: 1
+  weekly: 0
+  monthly: 0
+
+restore_test:
+  target: host=scratch-db user=postgres dbname=postgres
+  password_env: SCRATCH_PASSWORD
+  every: 5m
+  checks:
+    - name: every order has items
+      database: shop
+      sql: >
+        select not exists (
+          select 1 from orders o
+          where not exists (select 1 from order_items i where i.order_id = o.id))
+    - name: no negative prices
+      database: shop
+      sql: select count(*) = 0 from products where price < 0
+
+alerts:
+  label: demo-shop
+  email:
+    smtp_host: mailpit
+    smtp_port: 1025
+    sender: pgguard@demo.local
+    to: [dba@demo.local]
+  stale_after_hours: 1
+
+schedule:
+  backup_every: 2m
+  report_path: /var/lib/pgguard/report/index.html

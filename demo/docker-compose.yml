@@ -1,0 +1,69 @@
+# One-command demo:  docker compose up --build
+#   Report:      http://localhost:8080
+#   Alert inbox: http://localhost:8025
+# Passwords below are for this throwaway demo only.
+
+name: pgguard-demo
+
+services:
+  source-db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_PASSWORD: demo-source-password
+    volumes:
+      - ./seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    healthcheck:
+      # 127.0.0.1 only answers after the init scripts have finished
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "analytics"]
+      interval: 3s
+      retries: 40
+
+  scratch-db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: demo-scratch-password
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 3s
+      retries: 40
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025"
+
+  pgguard:
+    image: pgbackup-guard:demo
+    build:
+      context: ..
+      args:
+        PG_MAJOR: "16"
+    environment:
+      SOURCE_PASSWORD: demo-source-password
+      SCRATCH_PASSWORD: demo-scratch-password
+    volumes:
+      - ./pgguard.demo.yml:/etc/pgguard/pgguard.yml:ro
+      - backups:/var/lib/pgguard/backups
+      - report:/var/lib/pgguard/report
+    depends_on:
+      source-db: {condition: service_healthy}
+      scratch-db: {condition: service_healthy}
+      mailpit: {condition: service_started}
+    restart: unless-stopped
+
+  report:
+    image: nginx:alpine
+    volumes:
+      - type: volume
+        source: report
+        target: /usr/share/nginx/html
+        read_only: true
+        volume: {nocopy: true}
+    depends_on: [pgguard]
+    ports:
+      - "8080:80"
+
+volumes:
+  backups:
+  report:

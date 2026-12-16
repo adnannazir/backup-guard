@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="60">
+<title>{% if label %}{{ label }} · {% endif %}pgbackup-guard</title>
+<style>
+  :root { --ok:#1a7f37; --bad:#cf222e; --muted:#656d76; --line:#d0d7de; --bg:#f6f8fa; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; color:#1f2328; background:#fff; }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .banner { margin: 20px 0; padding: 16px 20px; border-radius: 10px; color:#fff; font-weight: 600; font-size: 17px; }
+  .banner.ok { background: var(--ok); } .banner.bad { background: var(--bad); }
+  .banner ul { margin: 8px 0 0; padding-left: 20px; font-weight: 400; font-size: 14px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 24px; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; background: var(--bg); }
+  .card b { display:block; font-size: 13px; color: var(--muted); font-weight: 500; margin-bottom: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .pill { display:inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .pill.ok { background:#dafbe1; color: var(--ok); } .pill.bad { background:#ffebe9; color: var(--bad); }
+  .err { color: var(--bad); font-size: 12px; margin-top: 4px; }
+  h2 { font-size: 16px; margin: 32px 0 8px; }
+  code { font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>{% if label %}{{ label }} · {% endif %}PostgreSQL backups</h1>
+  <div class="muted">Generated {{ generated }} by pgbackup-guard {{ version }} · refreshes every minute</div>
+
+  {% if health.ok %}
+  <div class="banner ok">Healthy: recent backup verified{% if restore and restore.ok %} and restored successfully{% endif %}.</div>
+  {% else %}
+  <div class="banner bad">Problems found
+    <ul>{% for p in health.problems %}<li>{{ p }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+
+  <div class="cards">
+    {% for line in summary %}
+    {% set parts = line.split(': ', 1) %}
+    <div class="card"><b>{{ parts[0] }}</b>{{ parts[1] }}</div>
+    {% endfor %}
+  </div>
+
+  {% if restore %}
+  <h2>Last restore test · backup {{ restore.run_id }} on <code>{{ restore.target }}</code></h2>
+  <table>
+    <tr><th>Database</th><th>Result</th><th>Restore time</th><th>Checks</th></tr>
+    {% for db in restore.databases %}
+    <tr>
+      <td>{{ db.database }}</td>
+      <td><span class="pill {{ 'ok' if db.ok else 'bad' }}">{{ 'passed' if db.ok else 'failed' }}</span></td>
+      <td>{{ human_duration(db.restore_s or 0) }}</td>
+      <td>{% for c in db.checks %}<div>{{ '✓' if c.ok else '✗' }} {{ c.name }}{% if c.detail %} <span class="muted">· {{ c.detail }}</span>{% endif %}</div>{% endfor %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+
+  <h2>Backups</h2>
+  <table>
+    <tr><th>Run (UTC)</th><th>Status</th><th>Databases</th><th>Size</th><th>Took</th><th>Verified</th><th>Restore test</th></tr>
+    {% for r in rows %}
+    <tr>
+      <td><code>{{ r.run_id }}</code></td>
+      <td><span class="pill {{ 'ok' if r.good else 'bad' }}">{{ r.status }}</span>
+        {% for e in r.errors[:3] %}<div class="err">{{ e }}</div>{% endfor %}</td>
+      <td>{{ r.databases }}</td><td>{{ r.size }}</td><td>{{ r.duration }}</td>
+      <td>{{ r.verified }}</td><td>{{ r.restore }} {{ r.restore_time }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="7" class="muted">No backups yet.</td></tr>
+    {% endfor %}
+  </table>
+</main>
+</body>
+</html>

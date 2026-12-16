@@ -1,0 +1,52 @@
+# Nightly backup cycle in Kubernetes. Backups go to a PersistentVolumeClaim.
+# Create the secret first:
+#   kubectl create secret generic pgguard --from-literal=SOURCE_PASSWORD=... --from-literal=SCRATCH_PASSWORD=...
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pgguard-config
+data:
+  pgguard.yml: |
+    source:
+      host: postgres.default.svc.cluster.local
+      user: backup_user
+      password_env: SOURCE_PASSWORD
+    backup:
+      storage: /var/lib/pgguard/backups
+    restore_test:
+      target: host=pg-scratch.default.svc.cluster.local user=postgres dbname=postgres
+      password_env: SCRATCH_PASSWORD
+    alerts:
+      label: k8s-prod
+      slack: {webhook_env: SLACK_WEBHOOK_URL}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pgbackup-guard
+spec:
+  schedule: "15 2 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsUser: 999
+            fsGroup: 999
+          containers:
+            - name: pgguard
+              image: registry.example.com/pgbackup-guard:16   # build it from this repo first
+              args: ["run"]
+              envFrom:
+                - secretRef: {name: pgguard}
+              volumeMounts:
+                - {name: config, mountPath: /etc/pgguard, readOnly: true}
+                - {name: backups, mountPath: /var/lib/pgguard/backups}
+          volumes:
+            - name: config
+              configMap: {name: pgguard-config}
+            - name: backups
+              persistentVolumeClaim: {claimName: pgguard-backups}
