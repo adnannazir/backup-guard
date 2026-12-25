@@ -73,6 +73,44 @@ jobs:
           BACKUP_GUARD_TEST_S3_SECRET: demo-secret-key
         run: pytest -n auto -rs
 
+  mysql:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {server: "mysql:8.0"}
+          - {server: "mysql:8.4"}
+          - {server: "mysql:9.7"}
+          - {server: "mysql:26.10"}
+          - {server: "mysql:8.0", client: "mysql:8.4"}      # newer programs, older server
+          - {server: "mariadb:10.11"}
+          - {server: "mariadb:11.4"}
+          - {server: "mariadb:11.8"}
+          - {server: "mariadb:12.3"}
+          - {server: "mariadb:10.11", client: "mariadb:12.3"}
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/run-mysql.sh ${{ matrix.server }} ${{ matrix.client || matrix.server }}
+
+  demo-mysql:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the demo
+        working-directory: demo
+        run: |
+          docker compose -f docker-compose.mysql.yml up --build -d
+          for _ in $(seq 60); do curl -sf http://127.0.0.1:9748/healthz && exit 0; sleep 3; done
+          docker compose -f docker-compose.mysql.yml logs backup-guard
+          exit 1
+      - name: A broken backup must be noticed
+        working-directory: demo
+        run: |
+          ./break-backup.sh mysql
+          curl -sf http://127.0.0.1:8025/api/v1/messages | grep "backup verification failed"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9748/healthz)" = 503
+
   demo:
     # The image and the demo, as a visitor would start them.
     runs-on: ubuntu-latest

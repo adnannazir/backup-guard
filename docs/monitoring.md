@@ -35,7 +35,7 @@ Every metric has a `server` label (`alerts.label`, or host and port). Where it a
 | `last_offsite_test_success`, `..._timestamp_seconds`, `..._duration_seconds` | The last restore test of an off-site copy |
 | `database_dump_bytes{database=...}` | Size of each database's newest dump |
 | `backups`, `backups_bytes`, `storage_free_bytes` | How many are kept, their size, free space |
-| `info{version=...}` | Version |
+| `info{version=..., engine=...}` | Version of backup-guard, kind of server |
 
 Ready-made alert rules are in [examples/prometheus/alerts.yml](../examples/prometheus/alerts.yml).
 

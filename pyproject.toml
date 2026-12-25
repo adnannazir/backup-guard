@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "backup-guard"
-version = "0.2.0"
-description = "PostgreSQL backups that prove they can be restored: pg_dump and pg_basebackup, restore tests, safe retention, encrypted S3 copies and alerts."
+version = "0.3.0"
+description = "PostgreSQL, MySQL and MariaDB backups that prove they can be restored: restore tests, safe retention, encrypted S3 copies and alerts."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Adnan Nazir" }]
-keywords = ["postgresql", "backup", "pg_dump", "pg_basebackup", "restore", "s3", "dba", "devops", "monitoring"]
+keywords = ["postgresql", "mysql", "mariadb", "backup", "pg_dump", "mysqldump", "restore", "s3", "dba", "devops", "monitoring"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",

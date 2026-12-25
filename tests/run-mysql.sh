@@ -1,0 +1,63 @@
+#!/usr/bin/env sh
+# Runs the MySQL and MariaDB tests against throw-away servers in Docker.
+#
+#   tests/run-mysql.sh mysql:8.4                  the servers and the client programs
+#   tests/run-mysql.sh mysql:8.0 mysql:8.4        an older server with newer client programs
+#   tests/run-mysql.sh mariadb:11.8 mariadb:11.8 -k accounts     and arguments for pytest
+set -eu
+cd "$(dirname "$0")/.."
+server=${1:?which image? for example mysql:8.4}
+client=${2:-$server}
+[ $# -gt 2 ] && shift 2 || shift $#
+
+tag=backup-guard-test:$(echo "$client" | tr -c 'a-z0-9.\n' '-')
+net=backup-guard-test-$$
+password=test-only-password
+
+cleanup() {
+  docker rm -fv "$net-source" "$net-scratch" "$net-s3" >/dev/null 2>&1 || true
+  docker network rm "$net" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+docker build -q -f Dockerfile.mysql --build-arg "CLIENT=$client" -t "$tag" . >/dev/null
+docker network create "$net" >/dev/null
+start() {
+  name=$1
+  shift
+  docker run -d --name "$net-$name" --network "$net" --network-alias "$name" \
+    -e MYSQL_ROOT_PASSWORD=$password -e MARIADB_ROOT_PASSWORD=$password "$server" "$@" >/dev/null
+}
+# The source writes a binary log, as most real servers do. A scratch server needs none.
+start source --log-bin=binlog --server-id=1
+case $server in
+  mysql*) start scratch --skip-log-bin ;;
+  *) start scratch ;;
+esac
+
+# For the off-site copies
+docker run -d --name "$net-s3" --network "$net" --network-alias s3 \
+  -v "$PWD/demo/s3.demo.json:/etc/s3.json:ro" chrislusf/seaweedfs:latest \
+  server -s3 -s3.config=/etc/s3.json -dir=/data >/dev/null
+
+docker run --rm --network "$net" -v "$PWD:/src:ro" -w /tmp --user 0 --entrypoint sh \
+  -e PYTHONPATH=/src/src -e PYTHONDONTWRITEBYTECODE=1 \
+  -e BACKUP_GUARD_TEST_MYSQL_SOURCE="host=source user=root password=$password" \
+  -e BACKUP_GUARD_TEST_MYSQL_SCRATCH="host=scratch user=root password=$password" \
+  -e BACKUP_GUARD_TEST_S3_ENDPOINT=http://s3:8333 \
+  -e BACKUP_GUARD_TEST_S3_KEY=demo-access-key -e BACKUP_GUARD_TEST_S3_SECRET=demo-secret-key \
+  "$tag" -c '
+    /opt/backup-guard/bin/pip install -q --disable-pip-version-check --root-user-action=ignore \
+      pytest pytest-xdist
+    python3 /src/tests/mysql_servers.py
+    python3 -c "
+import time, urllib.request
+for _ in range(60):
+    try:
+        urllib.request.urlopen(\"http://s3:8333/status\", timeout=2)
+        break
+    except OSError:
+        time.sleep(1)"
+    exec python3 -m pytest -p no:cacheprovider -c /src/pyproject.toml --rootdir /src \
+      -n auto -rs /src/tests/test_mysql.py "$@"' sh "$@"

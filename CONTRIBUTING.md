@@ -1,7 +1,7 @@
 # Contributing
 
 Bug reports and pull requests are welcome. For a bug, please add the output of `backup-guard doctor`
-and the versions of backup-guard and PostgreSQL. Remove host names if you like; passwords are masked
+and the versions of backup-guard and your database. Remove host names if you like; passwords are masked
 already.
 
 ## Setting up
@@ -27,6 +27,18 @@ export BACKUP_GUARD_TEST_S3_ENDPOINT=http://127.0.0.1:8333
 export BACKUP_GUARD_TEST_S3_KEY=demo-access-key BACKUP_GUARD_TEST_S3_SECRET=demo-secret-key
 pytest tests/test_remote.py
 ```
+
+The MySQL and MariaDB tests need two servers. One script starts them in Docker, runs the tests with
+the client programs of the version you name, and removes everything again:
+
+```bash
+tests/run-mysql.sh mysql:8.4
+tests/run-mysql.sh mariadb:11.8
+```
+
+To use servers of your own (the tests create and drop databases and accounts there), set
+`BACKUP_GUARD_TEST_MYSQL_SOURCE` and `BACKUP_GUARD_TEST_MYSQL_SCRATCH` to
+`host=... port=... user=root password=...`.
 
 ## Rules for changes
 

@@ -714,9 +714,7 @@ class MySQL(Engine):
                     found.append((False, f"{text}; use a newer one, or long dumps will fail"))
             for db in names:
                 if floats := query(conn, _FLOATS, db):
-                    what = (
-                        f"{len(floats)} FLOAT column(s) of {db}, for example {'.'.join(floats[0])}"
-                    )
+                    what = f"{len(floats)} FLOAT column(s) of {db}, first {'.'.join(floats[0])}"
                     found.append((True, f"{what}: {self.title}'s dump keeps 6 digits of them"))
                 odd = [n for n, engine, _ in list_tables(conn, db) if engine not in _TRANSACTIONAL]
                 if odd:

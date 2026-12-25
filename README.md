@@ -1,15 +1,17 @@
 # backup-guard
 
-**PostgreSQL backups that prove they can be restored.**
+**PostgreSQL, MySQL and MariaDB backups that prove they can be restored.**
 
 [![CI](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml)
 ![PostgreSQL 14 to 19](https://img.shields.io/badge/PostgreSQL-14%20to%2019-336791)
+![MySQL 8.0 to 26.10](https://img.shields.io/badge/MySQL-8.0%20to%2026.10-00758f)
+![MariaDB 10.11 to 12.3](https://img.shields.io/badge/MariaDB-10.11%20to%2012.3-c0765a)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-backup-guard backs up your PostgreSQL server, **restores the newest backup in a scratch
-place and checks the data**, copies it encrypted to S3 storage, deletes old backups safely, and
-tells you the moment anything goes wrong.
+backup-guard backs up your database server, **restores the newest backup in a scratch place and
+checks the data**, copies it encrypted to S3 storage, deletes old backups safely, and tells you the
+moment anything goes wrong.
 
 ![Status report of the demo: healthy, restore tests passed, encrypted off-site copies](docs/report.png)
 
@@ -46,7 +48,14 @@ Then break a backup on purpose and watch the alert arrive:
 ./break-backup.sh
 ```
 
-To see encrypted off-site copies as well, start it with a local S3 server:
+The same for MySQL:
+
+```bash
+docker compose -f docker-compose.mysql.yml up --build
+./break-backup.sh mysql
+```
+
+To see encrypted off-site copies as well (with PostgreSQL), start it with a local S3 server:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
@@ -56,40 +65,42 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 
 | | |
 | --- | --- |
-| **Database dumps** | `pg_dump` in custom format for each database, plus roles from `pg_dumpall` |
-| **Whole-cluster copies** | `pg_basebackup` with the WAL it needs, for fast recovery of everything at once |
-| **Verify** | SHA-256 of every file; `pg_restore` must read each dump; every file of a cluster copy must match PostgreSQL's own `backup_manifest`. Kept backups are read again every week |
-| **Restore test** | Dumps are restored into a scratch server: every table, exact row counts taken in the same snapshot as the dump, indexes, constraints, functions, and your own SQL checks. Cluster copies are started in isolation, opened, and checked page by page |
+| **Database dumps** | One for each database, with the database's own program: `pg_dump`, `mysqldump` or `mariadb-dump`. Users and their rights are saved as well |
+| **Whole-cluster copies** | PostgreSQL only: `pg_basebackup` with the WAL it needs, for fast recovery of everything at once |
+| **Verify** | SHA-256 of every file; each dump must be readable to its end; every file of a cluster copy must match PostgreSQL's own `backup_manifest`. Kept backups are read again every week |
+| **Restore test** | Dumps are restored into a scratch server: every table, exact row counts of the very same dump, indexes, constraints, views, stored code, and your own SQL checks. Cluster copies are started in isolation, opened, and checked page by page |
 | **Off-site copy** | Any S3-compatible storage. Encrypted before it leaves with a public key, so the secret key does not have to be on the backup server. The off-site copy can be restore-tested too |
 | **Retention** | Daily, weekly and monthly, separately for dumps, cluster copies and off-site copies |
 | **Restore** | One command for a database or a cluster, always into something new. It never overwrites |
 | **Alerts** | Email, Slack, JSON webhook, healthchecks.io-style ping |
 | **Monitoring** | Terminal status, HTML page, JSON, Prometheus metrics |
 
-Nothing is locked in: the files are ordinary `pg_dump` archives, `pg_basebackup` tar files and
-[age](https://age-encryption.org) files, so you can
+Nothing is locked in: the files are ordinary `pg_dump` archives, SQL files packed with gzip,
+`pg_basebackup` tar files and [age](https://age-encryption.org) files, so you can
 [restore by hand](docs/restore.md#without-backup-guard) without this tool.
 
 ## Install
 
-**Docker.** The image holds the PostgreSQL programs. Choose the major version of your server:
+**Docker.** The image holds the client programs. Choose the version of your server:
 
 ```bash
-docker build --build-arg PG_MAJOR=17 -t backup-guard .
+docker build --build-arg PG_MAJOR=17 -t backup-guard .                                  # PostgreSQL
+docker build -f Dockerfile.mysql --build-arg CLIENT=mysql:8.4 -t backup-guard .         # MySQL
+docker build -f Dockerfile.mysql --build-arg CLIENT=mariadb:11.8 -t backup-guard .      # MariaDB
 docker run --rm -v ./backup-guard.yml:/etc/backup-guard/backup-guard.yml:ro \
   -v backup-guard-backups:/var/lib/backup-guard/backups \
   -e SOURCE_PASSWORD -e SCRATCH_PASSWORD backup-guard run
 ```
 
-**pip.** Needs the PostgreSQL client programs on the PATH:
+**pip.** Needs the client programs of your database on the PATH:
 
 ```bash
 pip install "backup-guard[all] @ git+https://github.com/adnannazir/backup-guard"
 backup-guard -c /etc/backup-guard/backup-guard.yml doctor
 ```
 
-Leave out `[all]` if you need neither S3 nor encryption. Run it as an ordinary user such as
-`postgres`, not as root.
+`[all]` brings support for MySQL and MariaDB, S3 and encryption. Without it, you get PostgreSQL and
+local backups. Run it as an ordinary user such as `postgres`, not as root.
 
 `backup-guard doctor` checks the config, connections, rights, versions, disk and alert channels before
 the first real run. Then start `backup-guard run` from [cron](examples/cron), a
@@ -97,6 +108,8 @@ the first real run. Then start `backup-guard run` from [cron](examples/cron), a
 keep `backup-guard schedule` running in a container.
 
 ## Configuration
+
+For PostgreSQL:
 
 ```yaml
 source:
@@ -136,7 +149,25 @@ alerts:
   ping: {url: "https://hc-ping.com/your-uuid"}
 ```
 
-Every option is in [docs/configuration.md](docs/configuration.md).
+For MySQL, and with `engine: mariadb` for MariaDB, these parts are different:
+
+```yaml
+source:
+  engine: mysql
+  host: db.example.internal
+  user: backup_user
+  password_env: SOURCE_PASSWORD
+
+backup:
+  storage: /var/backups/mysql
+
+restore_test:
+  target: host=scratch-db user=root
+  password_env: SCRATCH_PASSWORD
+```
+
+Every option is in [docs/configuration.md](docs/configuration.md). One config is for one server; for
+more servers, use one config file each.
 
 ## Commands
 
@@ -151,8 +182,8 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 | `backup-guard backup [--type physical]` | One backup now |
 | `backup-guard verify [RUN] [--all] [--remote]` | Read the files again and compare checksums |
 | `backup-guard restore-test [RUN] [--remote]` | Restore in a scratch place and check, now |
-| `backup-guard restore [RUN] -d DB --to CONNINFO` | Restore one database into a new one |
-| `backup-guard restore-cluster [RUN] -D FOLDER` | Unpack a cluster copy, ready to start |
+| `backup-guard restore [RUN] -d DB --to SERVER` | Restore one database into a new one |
+| `backup-guard restore-cluster [RUN] -D FOLDER` | Unpack a cluster copy, ready to start (PostgreSQL) |
 | `backup-guard push`, `backup-guard fetch [RUN] -o FOLDER` | Copy to, or bring back from, off-site storage |
 | `backup-guard keygen -o FILE` | Make a key pair for encryption |
 | `backup-guard prune [--dry-run] [--remote]` | Apply the retention rules |
@@ -163,7 +194,7 @@ Exit codes: `0` all good, `1` something failed, `2` config error, `3` another ru
 
 ## Rights for the backup user
 
-A superuser works, but a role of its own is better:
+A superuser works, but a user of its own is better. For PostgreSQL:
 
 ```sql
 CREATE ROLE backup_user LOGIN PASSWORD '...';
@@ -175,14 +206,29 @@ Physical backups also need a `replication` line for this user in `pg_hba.conf`. 
 level security, add `BYPASSRLS`: without it the backup stops with an error instead of quietly
 saving only the rows this user may see.
 
+For MySQL and MariaDB:
+
+```sql
+CREATE USER backup_user@'%' IDENTIFIED BY '...';
+GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON *.* TO backup_user@'%';
+```
+
+With less than that, MySQL would leave triggers, events or procedures out of the dump without a word.
+backup-guard checks the rights before each dump and stops with an error instead.
+
 ## Good to know
 
-- **What is lost in a disaster:** everything since the last backup. There is no WAL archiving, so
-  you cannot recover to a chosen minute. If you need that, use
+- **What is lost in a disaster:** everything since the last backup. WAL and binary logs are not
+  archived, so you cannot recover to a chosen minute. If you need that, use
   [pgBackRest](https://pgbackrest.org), [Barman](https://pgbarman.org) or
-  [WAL-G](https://github.com/wal-g/wal-g), which are also the better choice for very large
-  databases. backup-guard can still run beside them as an independent, tested copy.
-- **Role passwords** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
+  [WAL-G](https://github.com/wal-g/wal-g) for PostgreSQL, and
+  [Percona XtraBackup](https://docs.percona.com/percona-xtrabackup/) or mariadb-backup with the
+  binary logs for the others. They are also the better choice for very large databases. backup-guard
+  can still run beside them as an independent, tested copy.
+- **MySQL and MariaDB are backed up with dumps only.** Loading a large dump takes much longer than
+  copying files back. The time of the last restore test tells you how long. There are
+  [a few more things to know](docs/mysql.md), for example about MyISAM tables and FLOAT columns.
+- **Passwords of database users** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
   Set them again after rebuilding a server from dumps. Physical backups contain them.
 - **Local backups are not encrypted**, only the off-site copies. Protect the storage folder and
   its disk.
@@ -190,6 +236,7 @@ saving only the rows this user may see.
 ## Documentation
 
 - [Configuration](docs/configuration.md): every option
+- [MySQL and MariaDB](docs/mysql.md): versions, rights, the scratch server, limits
 - [Restoring](docs/restore.md): what to do when you need a backup, with and without this tool
 - [How it works](docs/how-it-works.md): files, safety rules, what each test proves
 - [Monitoring](docs/monitoring.md): metrics and Prometheus alert rules
@@ -198,7 +245,8 @@ saving only the rows this user may see.
 
 ## Roadmap
 
-- WAL archiving and point-in-time recovery
+- Point-in-time recovery from WAL and binary logs
+- Whole-server copies for MySQL and MariaDB
 - Incremental physical backups (PostgreSQL 17 and newer)
 - Encryption of the local copies
 
@@ -208,5 +256,5 @@ MIT. See [LICENSE](LICENSE).
 
 ---
 
-Need help with PostgreSQL backups, performance or migrations? I'm available for freelance work:
+Need help with PostgreSQL or MySQL backups, performance or migrations? I'm available for freelance work:
 [Upwork profile](https://www.upwork.com/freelancers/~01755c79da5f21b753).

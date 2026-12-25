@@ -10,6 +10,7 @@ server, and the client programs of the same version on the PATH. For example:
 from __future__ import annotations
 
 import os
+import time
 from contextlib import contextmanager
 
 from backup_guard.mysqltools import Endpoint, query, quote, target_endpoint
@@ -66,3 +67,20 @@ class Server:
                 self.run(f"select * from {quote(table)}", database=database), key=repr
             )
         return found
+
+
+def wait_until_ready(seconds: int = 120) -> None:
+    for dsn in (SOURCE, SCRATCH):
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                print(Server(dsn).version)
+                break
+            except Exception:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(1)
+
+
+if __name__ == "__main__":
+    wait_until_ready()

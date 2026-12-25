@@ -1,5 +1,8 @@
 # Restoring
 
+This page shows PostgreSQL. The commands are the same for MySQL and MariaDB; what is different there
+is in [MySQL and MariaDB](mysql.md#restoring).
+
 Practise this once before you need it. Every command here creates something new: a database that
 does not exist yet, or a cluster in an empty folder. Nothing that exists is changed.
 

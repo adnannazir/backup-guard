@@ -103,7 +103,7 @@ pass_ctx = click.make_pass_decorator(Ctx)
 @click.option("-q", "--quiet", is_flag=True, help="Warnings and errors only.")
 @click.pass_context
 def main(ctx: click.Context, config_path: Path, verbose: bool, quiet: bool) -> None:
-    """PostgreSQL backups that prove they can be restored."""
+    """PostgreSQL, MySQL and MariaDB backups that prove they can be restored."""
     _setup_logging(verbose, quiet)
     # Backups hold everything in your databases: files are for the backup user only.
     os.umask(0o077)
@@ -352,7 +352,9 @@ force_option = click.option("--force", is_flag=True, help="Use a backup that is 
 @main.command()
 @click.argument("run_id", required=False)
 @click.option("-d", "--database", required=True, help="Database to take from the backup.")
-@click.option("--to", "server", required=True, help="libpq connection string of the server.")
+@click.option(
+    "--to", "server", required=True, help="Server to restore to: 'host=... port=... user=...'."
+)
 @click.option("--as", "new_name", help="Name of the new database (default: the original name).")
 @click.option("--password-env", help="Variable that holds the server's password.")
 @click.option("-j", "--jobs", type=click.IntRange(1, 64), default=1, show_default=True)

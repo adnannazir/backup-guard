@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.0
+
+Backups of **MySQL** (8.0 to 26.10) and **MariaDB** (10.11 to 12.3). Configs for PostgreSQL work as
+before.
+
+### Added
+
+- `source.engine: mysql` or `mariadb`. Everything that PostgreSQL dumps have works for them too:
+  consistent backups, verify, restore tests on a scratch server, retention, encrypted off-site
+  copies, `restore`, `fetch`, `doctor`, alerts, metrics and the report. See
+  [MySQL and MariaDB](docs/mysql.md).
+- Every row in a MySQL or MariaDB dump is counted while it is written, so restore tests compare exact
+  numbers for tables of any size.
+- Missing rights that would leave triggers, events or procedures out of a dump without a word are
+  an error.
+- `Dockerfile.mysql`, a demo for MySQL, and `tests/run-mysql.sh`.
+- `source.ssl_ca` for all engines; `backup.mysqldump_args` and `backup.block_ddl` for MySQL and
+  MariaDB.
+- The label `engine` on the metric `backup_guard_info`.
+
+### Changed
+
+- `source.sslmode` accepts only the values that exist, instead of failing at the first connection.
+
+### Not included
+
+- Whole-server copies and point-in-time recovery for MySQL and MariaDB.
+
 ## 0.2.0
 
 **New name:** pgbackup-guard is now backup-guard, and the command `pgguard` is now `backup-guard`.
