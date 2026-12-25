@@ -3,9 +3,10 @@ import json
 import pytest
 
 from backup_guard.backup import dump_filenames
+from backup_guard.config import SourceConfig
 from backup_guard.lock import LockBusy, StorageLock
 from backup_guard.manifest import Run, find_run, list_runs, sha256_file
-from backup_guard.pgtools import archive_table_names
+from backup_guard.pgtools import archive_table_names, source_endpoint
 from backup_guard.restore_test import _only_harmless, scratch_name
 from backup_guard.secrets import mask
 
@@ -111,3 +112,10 @@ def test_only_the_known_harmless_restore_error_is_ignored():
     assert not _only_harmless(harmless + total.format(2))
     assert not _only_harmless("pg_restore: error: connection lost")
     assert not _only_harmless("")
+
+
+@pytest.mark.parametrize("host", ["db.example", "/var/run/postgresql", "::1"])
+def test_a_run_knows_its_server(tmp_path, host):
+    source = SourceConfig(host=host)
+    described = source_endpoint(source).describe()
+    assert Run(path=tmp_path, data={"source": described}).source_key == source.key

@@ -140,7 +140,7 @@ class Run:
     def source_key(self) -> str:
         """host:port of the server this run came from."""
         text = str(self.data.get("source", ""))
-        return text.rsplit("@", 1)[-1].split("/", 1)[0]
+        return text.rsplit("@", 1)[-1].rsplit("/", 1)[0]  # the host may be a socket folder
 
     @property
     def started_at(self) -> datetime:

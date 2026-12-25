@@ -25,6 +25,8 @@ See [Upgrading from 0.1](docs/upgrade-0.2.md).
   made a restore test fail.
 - SQL checks for a database that was not in the backup were skipped silently.
 - An alert that could not be delivered did not change the exit code.
+- With a socket folder as `source.host`, results of restore tests were lost when their backup was
+  pruned.
 - With PostgreSQL 17 client programs and an older scratch server, every restore test failed.
 
 ### Fixed: security
