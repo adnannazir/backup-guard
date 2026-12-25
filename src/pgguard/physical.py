@@ -112,9 +112,9 @@ def run_physical_backup(cfg: Config) -> Run:
         f"--checkpoint={opts.checkpoint}",
         "--manifest-checksums=SHA256",
         f"--label=pgbackup-guard {run.run_id}",
-        "-Z",
-        str(opts.compress),
     ]
+    if opts.compress:  # version 15 refuses level 0; no option at all means no compression
+        args += ["-Z", str(opts.compress)]
     if opts.max_rate:
         args.append(f"--max-rate={opts.max_rate}")
     try:

@@ -12,7 +12,8 @@ import shutil
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -130,6 +131,8 @@ def _with_lock(cfg: Config, kind: str, work: Callable[[], Event]) -> Event:
             return work()
     except LockBusy:
         raise
+    except BackupError as exc:
+        return Event(kind, False, "could not start", [mask(str(exc))])
     except Exception as exc:
         return crashed(kind, exc)
 
@@ -146,6 +149,18 @@ def _finish(cfg: Config, event: Event, show: bool = True) -> None:
 
 def _busy(exc: LockBusy) -> None:
     _fail(str(exc), EXIT_LOCKED)
+
+
+@contextmanager
+def _storage(cfg: Config) -> Iterator[None]:
+    """Hold the storage folder during a command, or exit with a plain message."""
+    try:
+        with locked(cfg):
+            yield
+    except LockBusy as exc:
+        _busy(exc)
+    except BackupError as exc:
+        _fail(str(exc))
 
 
 def _runs(cfg: Config) -> list[Run]:
@@ -273,13 +288,11 @@ def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
                     found = known or r.data.get("errors") or [f"status is {r.status}"]
                 problems += [f"{r.run_id}: {p}" for p in found]
         else:
-            # A run in progress saves the same manifests, so wait your turn.
-            with locked(cfg):
+            # A run in progress saves the same manifests, so they take turns.
+            with _storage(cfg):
                 targets = choose(_runs(cfg))
                 for r in targets:
                     problems += [f"{r.run_id}: {p}" for p in verify_run(r)["problems"]]
-    except LockBusy as exc:
-        _busy(exc)
     except RemoteError as exc:
         _fail(str(exc))
     ok = not problems
@@ -495,13 +508,10 @@ def prune(ctx: Ctx, dry_run: bool, remote: bool) -> None:
     cfg = ctx.cfg
     if remote and not cfg.remote:
         _fail("remote is not configured", EXIT_CONFIG)
-    try:
-        with locked(cfg):
-            deleted, paused, errors = (
-                do_remote_prune(cfg, dry_run=dry_run) if remote else do_prune(cfg, dry_run)
-            )
-    except LockBusy as exc:
-        _busy(exc)
+    with _storage(cfg):
+        deleted, paused, errors = (
+            do_remote_prune(cfg, dry_run=dry_run) if remote else do_prune(cfg, dry_run)
+        )
     verb = "would delete" if dry_run else "deleted"
     click.echo(f"{verb} {len(deleted)} backup(s)" + (f": {', '.join(deleted)}" if deleted else ""))
     if paused:
@@ -518,21 +528,17 @@ def prune(ctx: Ctx, dry_run: bool, remote: bool) -> None:
 def delete(ctx: Ctx, run_id: str, force: bool) -> None:
     """Delete one local backup, for example a damaged one. Off-site copies stay."""
     cfg = ctx.cfg
-    try:
-        with locked(cfg):
-            runs = _runs(cfg)
-            found = find_run(runs, run_id)
-            if found is None:
-                _fail(f"no backup {run_id}")
-            if find_run(runs, None, found.type) is found and not force:
-                _fail(
-                    f"{run_id} is the newest good {found.type} backup; use --force if you mean it"
-                )
+    with _storage(cfg):
+        runs = _runs(cfg)
+        found = find_run(runs, run_id)
+        if found is None:
+            _fail(f"no backup {run_id}")
+        if find_run(runs, None, found.type) is found and not force:
+            _fail(f"{run_id} is the newest good {found.type} backup; --force deletes it anyway")
+        try:
             delete_run(found)
-    except LockBusy as exc:
-        _busy(exc)
-    except OSError as exc:
-        _fail(f"cannot delete {run_id}: {exc}")
+        except OSError as exc:
+            _fail(f"cannot delete {run_id}: {exc}")
     click.echo(f"deleted {run_id}")
 
 

@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .alerts import Event
-from .backup import BackupError, run_backup
+from .backup import BackupError, prepare_storage, run_backup
 from .config import Config
 from .crypto import CryptoError
 from .durations import human_duration, human_size, parse_duration
@@ -47,8 +47,7 @@ _FETCH_PREFIX = ".offsite-test-"
 
 def locked(cfg: Config) -> StorageLock:
     """Take the storage folder for this process and clean up after runs that were killed."""
-    storage = cfg.backup.storage
-    storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prepare_storage(cfg)
     return _CleanLock(cfg)
 
 
@@ -99,7 +98,7 @@ def do_backup(cfg: Config, kind: str = "logical") -> Event:
         f"{human_duration(f['duration_s'])}"
         for f in run.files
     ]
-    details += run.data["errors"] + [p for p in result["problems"] if p not in run.data["errors"]]
+    details += run.data["errors"] or result["problems"]
     ok = run.ok and result["ok"]
     count = len(run.data["databases"])
     what = (
