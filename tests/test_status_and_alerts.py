@@ -72,6 +72,9 @@ def test_restore_test_due(storage):
     run.save()
     assert not restore_test_due(cfg, logical(cfg), NOW + timedelta(hours=5))
     assert restore_test_due(cfg, logical(cfg), NOW + timedelta(days=1))
+    run.data["restore_test"]["ok"] = False
+    run.save()
+    assert restore_test_due(cfg, logical(cfg), NOW + timedelta(minutes=1))
 
 
 def test_success_is_quiet_unless_asked():

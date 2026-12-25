@@ -6,7 +6,7 @@ from pgguard.backup import dump_filenames
 from pgguard.lock import LockBusy, StorageLock
 from pgguard.manifest import Run, find_run, list_runs, sha256_file
 from pgguard.pgtools import archive_table_names
-from pgguard.restore_test import scratch_name
+from pgguard.restore_test import _only_harmless, scratch_name
 from pgguard.secrets import mask
 
 
@@ -95,3 +95,19 @@ def test_table_names_are_found_in_a_dump_listing():
     found = archive_table_names(toc)
     assert {"public orders", "sales Order Lines"} <= found
     assert "public order" not in found
+
+
+def test_only_the_known_harmless_restore_error_is_ignored():
+    harmless = (
+        "pg_restore: error: could not execute query: ERROR:  "
+        'unrecognized configuration parameter "transaction_timeout"\n'
+        "Command was: SET transaction_timeout = 0;\n"
+    )
+    real = "pg_restore: error: could not execute query: ERROR:  out of memory\n"
+    total = "pg_restore: warning: errors ignored on restore: {}"
+    assert _only_harmless(harmless + total.format(1))
+    assert _only_harmless(harmless * 5 + total.format(2))  # parallel workers
+    assert not _only_harmless(harmless + real + total.format(2))
+    assert not _only_harmless(harmless + total.format(2))
+    assert not _only_harmless("pg_restore: error: connection lost")
+    assert not _only_harmless("")

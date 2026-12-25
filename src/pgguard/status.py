@@ -125,19 +125,23 @@ def _due(last: str | None, every: str, now: datetime) -> bool:
     return not last or now - from_iso(last) >= parse_duration(every) * 0.99 - timedelta(minutes=1)
 
 
+def _test_due(last: dict[str, Any] | None, every: str, now: datetime | None) -> bool:
+    if last and not last.get("ok"):
+        return True  # find out soon whether the newer backup is better
+    return _due((last or {}).get("finished_at"), every, now or utcnow())
+
+
 def restore_test_due(cfg: Config, kind: KindHealth, now: datetime | None = None) -> bool:
     options = test_options(cfg, kind.kind)
     if not options or not options.enabled:
         return False
-    last = (kind.last_restore_test or {}).get("finished_at")
-    return _due(last, options.every, now or utcnow())
+    return _test_due(kind.last_restore_test, options.every, now)
 
 
 def remote_test_due(cfg: Config, kind: KindHealth, now: datetime | None = None) -> bool:
     if not cfg.remote or not cfg.remote.restore_test_every or not test_options(cfg, kind.kind):
         return False
-    last = (kind.last_remote_test or {}).get("finished_at")
-    return _due(last, cfg.remote.restore_test_every, now or utcnow())
+    return _test_due(kind.last_remote_test, cfg.remote.restore_test_every, now)
 
 
 def physical_due(cfg: Config, kind: KindHealth, now: datetime | None = None) -> bool:

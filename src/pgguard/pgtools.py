@@ -24,7 +24,11 @@ log = logging.getLogger(__name__)
 
 
 class PgToolError(Exception):
-    """A client tool exited with an error."""
+    """A client tool exited with an error. `stderr` holds everything it printed."""
+
+    def __init__(self, message: str, stderr: str = "") -> None:
+        super().__init__(message)
+        self.stderr = stderr
 
 
 def find_tool(name: str) -> str:
@@ -127,7 +131,7 @@ def run_tool(
         raise PgToolError(f"{name} was stopped after {timeout:g} seconds (timeout)") from None
     err = mask(proc.stderr.decode(errors="replace").strip()) if proc.stderr else ""
     if proc.returncode != 0:
-        raise PgToolError(f"{name} failed (exit {proc.returncode}): {err[-2000:]}")
+        raise PgToolError(f"{name} failed (exit {proc.returncode}): {err[-2000:]}", err)
     if err:  # it worked, but had something to say, for example about circular foreign keys
         log.warning("%s: %s", name, err[-2000:])
     if stdout is None and proc.stdout is not None:

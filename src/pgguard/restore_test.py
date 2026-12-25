@@ -179,10 +179,31 @@ def run_sql_checks(
     return results
 
 
+# pg_restore 17 and newer sets this parameter on every server, and older ones refuse it.
+_HARMLESS = 'unrecognized configuration parameter "transaction_timeout"'
+
+
+def _only_harmless(stderr: str) -> bool:
+    """True when that setting is all that pg_restore complained about."""
+    errors = [line for line in stderr.splitlines() if line.startswith("pg_restore: error:")]
+    # Parallel workers print the error as well, but only the first process counts it.
+    counted = re.search(r"errors ignored on restore: (\d+)", stderr)
+    return (
+        bool(counted and errors)
+        and all(_HARMLESS in line for line in errors)
+        and int(counted[1]) <= len(errors)
+    )
+
+
 def restore_dump(
     path: str, into: Endpoint, timeout: float | None, options: tuple[str, ...] = ()
 ) -> None:
-    run_tool(["pg_restore", *options, "-d", into.conninfo, path], into, timeout=timeout)
+    try:
+        run_tool(["pg_restore", *options, "-d", into.conninfo, path], into, timeout=timeout)
+    except PgToolError as exc:
+        if not _only_harmless(exc.stderr):
+            raise
+        log.info("  pg_restore is newer than the server; ignored its transaction_timeout setting")
 
 
 def restore_database(
