@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0
+
+Backups of **Oracle Database** (18c to 26ai). Configs for the other databases work as before.
+
+### Added
+
+- `source.engine: oracle`, with `source.service` and `source.directory`. Each schema is exported with
+  Data Pump at one point in time, copied off the server over the database connection, and deleted
+  there. No Oracle software is needed on the machine of backup-guard. See
+  [Oracle Database](docs/oracle.md).
+- Verify, restore tests on a scratch server, retention, encrypted off-site copies, `restore`, `fetch`,
+  `doctor`, alerts, metrics and the report work for Oracle too.
+- `tests/run-oracle.sh`, and tests on Oracle 18c, 21c and 26ai.
+
+### Not included
+
+- RMAN, whole-server copies and point-in-time recovery for Oracle.
+
 ## 0.3.1
 
 ### Fixed

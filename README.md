@@ -1,11 +1,12 @@
 # backup-guard
 
-**PostgreSQL, MySQL and MariaDB backups that prove they can be restored.**
+**PostgreSQL, MySQL, MariaDB and Oracle backups that prove they can be restored.**
 
 [![CI](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml)
 ![PostgreSQL 14 to 19](https://img.shields.io/badge/PostgreSQL-14%20to%2019-336791)
 ![MySQL 8.0 to 26.10](https://img.shields.io/badge/MySQL-8.0%20to%2026.10-00758f)
 ![MariaDB 10.11 to 12.3](https://img.shields.io/badge/MariaDB-10.11%20to%2012.3-c0765a)
+![Oracle Database 18c to 26ai](https://img.shields.io/badge/Oracle-18c%20to%2026ai-c74634)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -65,7 +66,7 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 
 | | |
 | --- | --- |
-| **Database dumps** | One for each database, with the database's own program: `pg_dump`, `mysqldump` or `mariadb-dump`. Users and their rights are saved as well |
+| **Database dumps** | One for each database, with the database's own program: `pg_dump`, `mysqldump`, `mariadb-dump` or, for the schemas of Oracle, Data Pump. Users and their rights are saved as well |
 | **Whole-cluster copies** | PostgreSQL only: `pg_basebackup` with the WAL it needs, for fast recovery of everything at once |
 | **Verify** | SHA-256 of every file; each dump must be readable to its end; every file of a cluster copy must match PostgreSQL's own `backup_manifest`. Kept backups are read again every week |
 | **Restore test** | Dumps are restored into a scratch server: every table, exact row counts of the very same dump, indexes, constraints, views, stored code, and your own SQL checks. Cluster copies are started in isolation, opened, and checked page by page |
@@ -75,7 +76,7 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 | **Alerts** | Email, Slack, JSON webhook, healthchecks.io-style ping |
 | **Monitoring** | Terminal status, HTML page, JSON, Prometheus metrics |
 
-Nothing is locked in: the files are ordinary `pg_dump` archives, SQL files packed with gzip,
+Nothing is locked in: the files are ordinary `pg_dump` archives, SQL or Data Pump files packed with gzip,
 `pg_basebackup` tar files and [age](https://age-encryption.org) files, so you can
 [restore by hand](docs/restore.md#without-backup-guard) without this tool.
 
@@ -87,19 +88,20 @@ Nothing is locked in: the files are ordinary `pg_dump` archives, SQL files packe
 docker build --build-arg PG_MAJOR=17 -t backup-guard .                                  # PostgreSQL
 docker build -f Dockerfile.mysql --build-arg CLIENT=mysql:8.4 -t backup-guard .         # MySQL
 docker build -f Dockerfile.mysql --build-arg CLIENT=mariadb:11.8 -t backup-guard .      # MariaDB
+docker build -t backup-guard .                                                          # Oracle
 docker run --rm -v ./backup-guard.yml:/etc/backup-guard/backup-guard.yml:ro \
   -v backup-guard-backups:/var/lib/backup-guard/backups \
   -e SOURCE_PASSWORD -e SCRATCH_PASSWORD backup-guard run
 ```
 
-**pip.** Needs the client programs of your database on the PATH:
+**pip.** Needs the client programs of your database on the PATH. For Oracle, none are needed:
 
 ```bash
 pip install "backup-guard[all] @ git+https://github.com/adnannazir/backup-guard"
 backup-guard -c /etc/backup-guard/backup-guard.yml doctor
 ```
 
-`[all]` brings support for MySQL and MariaDB, S3 and encryption. Without it, you get PostgreSQL and
+`[all]` brings support for MySQL, MariaDB and Oracle, S3 and encryption. Without it, you get PostgreSQL and
 local backups. Run it as an ordinary user such as `postgres`, not as root.
 
 `backup-guard doctor` checks the config, connections, rights, versions, disk and alert channels before
@@ -166,6 +168,25 @@ restore_test:
   password_env: SCRATCH_PASSWORD
 ```
 
+For Oracle, a "database" is a schema:
+
+```yaml
+source:
+  engine: oracle
+  host: db.example.internal
+  service: APPPDB
+  user: backup_user
+  password_env: SOURCE_PASSWORD
+  databases: [SHOP, PAYROLL]
+
+backup:
+  storage: /var/backups/oracle
+
+restore_test:
+  target: host=scratch-db service=FREEPDB1 user=system
+  password_env: SCRATCH_PASSWORD
+```
+
 Every option is in [docs/configuration.md](docs/configuration.md). One config is for one server; for
 more servers, use one config file each.
 
@@ -216,18 +237,22 @@ GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON *.* TO backup_user@'%';
 With less than that, MySQL would leave triggers, events or procedures out of the dump without a word.
 backup-guard checks the rights before each dump and stops with an error instead.
 
+For Oracle, the user needs the role `DATAPUMP_EXP_FULL_DATABASE` and a directory object for the files
+on their way. [The statements are here](docs/oracle.md#the-backup-user).
+
 ## Good to know
 
-- **What is lost in a disaster:** everything since the last backup. WAL and binary logs are not
+- **What is lost in a disaster:** everything since the last backup. WAL, redo and binary logs are not
   archived, so you cannot recover to a chosen minute. If you need that, use
   [pgBackRest](https://pgbackrest.org), [Barman](https://pgbarman.org) or
   [WAL-G](https://github.com/wal-g/wal-g) for PostgreSQL, and
   [Percona XtraBackup](https://docs.percona.com/percona-xtrabackup/) or mariadb-backup with the
-  binary logs for the others. They are also the better choice for very large databases. backup-guard
-  can still run beside them as an independent, tested copy.
-- **MySQL and MariaDB are backed up with dumps only.** Loading a large dump takes much longer than
+  binary logs for MySQL and MariaDB. For Oracle, that is RMAN. They are also the better choice for
+  very large databases. backup-guard can still run beside them as an independent, tested copy.
+- **MySQL, MariaDB and Oracle are backed up with dumps only.** Loading a large dump takes much longer than
   copying files back. The time of the last restore test tells you how long. There are
-  [a few more things to know](docs/mysql.md), for example about MyISAM tables and FLOAT columns.
+  [a few more things to know](docs/mysql.md), for example about MyISAM tables and FLOAT columns, and
+  [some for Oracle](docs/oracle.md#good-to-know).
 - **Passwords of database users** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
   Set them again after rebuilding a server from dumps. Physical backups contain them.
 - **Local backups are not encrypted**, only the off-site copies. Protect the storage folder and
@@ -237,6 +262,7 @@ backup-guard checks the rights before each dump and stops with an error instead.
 
 - [Configuration](docs/configuration.md): every option
 - [MySQL and MariaDB](docs/mysql.md): versions, rights, the scratch server, limits
+- [Oracle Database](docs/oracle.md): versions, rights, how the files travel, limits, RMAN
 - [Restoring](docs/restore.md): what to do when you need a backup, with and without this tool
 - [How it works](docs/how-it-works.md): files, safety rules, what each test proves
 - [Monitoring](docs/monitoring.md): metrics and Prometheus alert rules
@@ -256,5 +282,5 @@ MIT. See [LICENSE](LICENSE).
 
 ---
 
-Need help with PostgreSQL or MySQL backups, performance or migrations? I'm available for freelance work:
+Need help with PostgreSQL, MySQL or Oracle backups, performance or migrations? I'm available for freelance work:
 [Upwork profile](https://www.upwork.com/freelancers/~01755c79da5f21b753).

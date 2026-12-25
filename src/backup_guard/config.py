@@ -69,24 +69,38 @@ _DEFAULTS = {
     "postgresql": {"port": 5432, "user": "postgres"},
     "mysql": {"port": 3306, "user": "root"},
     "mariadb": {"port": 3306, "user": "root"},
+    "oracle": {"port": 1521, "user": "system"},
 }
 
 
 class SourceConfig(_Strict):
-    engine: Literal["postgresql", "mysql", "mariadb"] = "postgresql"
+    engine: Literal["postgresql", "mysql", "mariadb", "oracle"] = "postgresql"
     host: str = "localhost"
-    port: int = Field(default=5432, description="Default 3306 for MySQL and MariaDB.")
-    user: str = Field(default="postgres", description="Default root for MySQL and MariaDB.")
+    port: int = Field(
+        default=5432, description="Default 3306 for MySQL and MariaDB, 1521 for Oracle."
+    )
+    user: str = Field(
+        default="postgres", description="Default root for MySQL and MariaDB, system for Oracle."
+    )
     password_env: str | None = Field(
         default=None,
         description="Name of an environment variable holding the password. If unset, PGPASSWORD "
-        "or ~/.pgpass is used for PostgreSQL, and MYSQL_PWD for MySQL and MariaDB.",
+        "or ~/.pgpass is used for PostgreSQL, MYSQL_PWD for MySQL and MariaDB, and ORACLE_PWD "
+        "for Oracle.",
     )
     sslmode: str | None = None
     ssl_ca: Path | None = Field(
         default=None, description="Certificate file to check the server's certificate with."
     )
     maintenance_db: str = "postgres"
+    service: str | None = Field(
+        default=None, description="Oracle: service name, such as that of a pluggable database."
+    )
+    directory: str = Field(
+        default="DATA_PUMP_DIR",
+        pattern=r"^[A-Z0-9_$#]{1,128}$",
+        description="Oracle: directory object on the server that exports pass through.",
+    )
     databases: list[str] | Literal["all"] = "all"
     exclude: list[str] = Field(default_factory=lambda: ["template0", "template1"])
 
@@ -108,7 +122,16 @@ class SourceConfig(_Strict):
     @property
     def key(self) -> str:
         """Tells the runs of different servers apart when they share a storage folder."""
-        return f"{self.host}:{self.port}"
+        where = f"{self.host}:{self.port}"
+        return f"{where}/{self.service}" if self.service else where
+
+    @model_validator(mode="after")
+    def _service_for_oracle(self) -> SourceConfig:
+        if self.engine == "oracle" and not self.service:
+            raise ValueError("oracle needs a service, for example service: ORCLPDB1")
+        if self.engine != "oracle" and self.service:
+            raise ValueError("service is for Oracle only")
+        return self
 
 
 class BackupConfig(_Strict):
@@ -429,9 +452,11 @@ class Config(_Strict):
         if self.physical:
             raise ValueError("physical backups work for PostgreSQL only")
         if backup.pg_dump_args:
-            raise ValueError("backup.pg_dump_args is for PostgreSQL; use backup.mysqldump_args")
+            raise ValueError("backup.pg_dump_args is for PostgreSQL")
         if not isinstance(backup.compress, int):
-            raise ValueError("backup.compress has to be 0 to 9 for MySQL and MariaDB")
+            raise ValueError("backup.compress has to be 0 to 9 for this engine")
+        if self.source.engine == "oracle" and (backup.mysqldump_args or backup.block_ddl):
+            raise ValueError("backup.mysqldump_args and backup.block_ddl are for MySQL and MariaDB")
         return self
 
     @property

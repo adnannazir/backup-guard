@@ -93,6 +93,17 @@ jobs:
       - uses: actions/checkout@v4
       - run: tests/run-mysql.sh ${{ matrix.server }} ${{ matrix.client || matrix.server }}
 
+  oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        server: ["oracle-xe:18-slim", "oracle-xe:21-slim", "oracle-free:23-slim"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/run-oracle.sh gvenzl/${{ matrix.server }}
+
   demo-mysql:
     runs-on: ubuntu-latest
     steps:

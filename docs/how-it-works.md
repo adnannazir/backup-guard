@@ -5,8 +5,8 @@
 `backup-guard run` does this, one run at a time per storage folder:
 
 1. **Back up.** Each database is dumped into a `.partial` folder. Rows are counted in the same
-   snapshot that `pg_dump` uses, or while the output of `mysqldump` passes by, so the numbers
-   describe exactly what is in the dump. When a physical backup is due, `pg_basebackup` copies the
+   snapshot that `pg_dump` uses, while the output of `mysqldump` passes by, or by Data Pump itself,
+   so the numbers describe exactly what is in the dump. When a physical backup is due, `pg_basebackup` copies the
    cluster.
 2. **Verify.** Files are forced to disk, hashed and read back. The folder gets its final name only
    when everything is written, so half a backup never looks like a whole one.
@@ -25,6 +25,7 @@
     globals.sql                users, roles and their rights
     shop.dump                  one pg_dump archive per database
     shop.sql.gz                or, for MySQL and MariaDB, one SQL file
+    SHOP.dmp.gz                or, for Oracle, one Data Pump file per schema
   2026-12-15T021500Z/          a physical run
     manifest.json
     base.tar.gz  pg_wal.tar.gz  backup_manifest
@@ -63,10 +64,11 @@ checked with the server's identity, not its address. For each database:
 
 - the file matches its checksum, and it loads without errors
 - every table is there
-- row counts are equal. MySQL and MariaDB: for every table. PostgreSQL: for tables up to
+- row counts are equal. MySQL, MariaDB and Oracle: for every table. PostgreSQL: for tables up to
   `count_rows_max` rows; larger tables are compared with the server's own estimate, with a tolerance
 - the numbers of indexes, constraints, views, sequences, functions, triggers and so on are equal
-  (extensions and large objects for PostgreSQL; columns, partitions and events for the others)
+  (extensions and large objects for PostgreSQL; columns, partitions and events for MySQL and
+  MariaDB; packages, types and partitions for Oracle)
 - your SQL checks return true
 
 Ownership and grants are not restored in the test, because the users do not exist there.

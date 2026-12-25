@@ -103,7 +103,7 @@ pass_ctx = click.make_pass_decorator(Ctx)
 @click.option("-q", "--quiet", is_flag=True, help="Warnings and errors only.")
 @click.pass_context
 def main(ctx: click.Context, config_path: Path, verbose: bool, quiet: bool) -> None:
-    """PostgreSQL, MySQL and MariaDB backups that prove they can be restored."""
+    """PostgreSQL, MySQL, MariaDB and Oracle backups that prove they can be restored."""
     _setup_logging(verbose, quiet)
     # Backups hold everything in your databases: files are for the backup user only.
     os.umask(0o077)

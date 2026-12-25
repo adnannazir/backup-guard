@@ -40,6 +40,16 @@ To use servers of your own (the tests create and drop databases and accounts the
 `BACKUP_GUARD_TEST_MYSQL_SOURCE` and `BACKUP_GUARD_TEST_MYSQL_SCRATCH` to
 `host=... port=... user=root password=...`.
 
+The Oracle tests need two databases too. A run takes about 20 minutes, because each Data Pump job
+needs half a minute or more. Please read the licence that comes with the image first:
+
+```bash
+tests/run-oracle.sh gvenzl/oracle-free:23-slim
+```
+
+For databases of your own, set `BACKUP_GUARD_TEST_ORACLE_SOURCE` and `BACKUP_GUARD_TEST_ORACLE_SCRATCH`
+to `host=... service=... user=system password=...`.
+
 ## Rules for changes
 
 - **A backup tool must fail loudly.** Anything unexpected becomes an alert and exit code 1. Never

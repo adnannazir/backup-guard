@@ -1,3 +1,3 @@
 """backup-guard: database backups that prove they can be restored."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"

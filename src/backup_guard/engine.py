@@ -160,4 +160,8 @@ def engine_for(name: str | None) -> Engine:
         from .mysql import MySQL
 
         return MySQL(mariadb=name == "mariadb")
+    if name == "oracle":
+        from .oracle import Oracle
+
+        return Oracle()
     raise ToolError(f"this version of backup-guard does not know {name} backups")

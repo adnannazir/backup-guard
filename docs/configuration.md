@@ -5,8 +5,8 @@ change it with `-c PATH` or the `BACKUP_GUARD_CONFIG` environment variable. Unkn
 so a typo is caught by `backup-guard doctor` instead of being ignored.
 
 **Secrets never go in this file.** Every password is read from an environment variable that you
-name (`password_env`), or from the usual places: `PGPASSWORD` or `~/.pgpass` for PostgreSQL, and
-`MYSQL_PWD` for MySQL and MariaDB. Any string value may also use
+name (`password_env`), or from the usual places: `PGPASSWORD` or `~/.pgpass` for PostgreSQL,
+`MYSQL_PWD` for MySQL and MariaDB, and `ORACLE_PWD` for Oracle. Any string value may also use
 `${VAR}` or `${VAR:-default}`.
 
 Durations use `s`, `m`, `h`, `d`, `w` and can be combined: `30m`, `1h30m`, `1d`, `1w`.
@@ -19,18 +19,20 @@ Working examples: [the demo](../demo/backup-guard.demo.yml),
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `engine` | `postgresql` | `postgresql`, `mysql` or `mariadb` |
-| `host` | `localhost` | Host name; or the socket folder for PostgreSQL, the socket file for the others |
-| `port` | `5432`, or `3306` | |
-| `user` | `postgres`, or `root` | See "Rights for the backup user" in the README |
+| `engine` | `postgresql` | `postgresql`, `mysql`, `mariadb` or `oracle` |
+| `host` | `localhost` | Host name; or the socket folder for PostgreSQL, the socket file for MySQL and MariaDB |
+| `port` | `5432`, `3306` or `1521` | |
+| `service` | none | Oracle, required: the service name of the pluggable database, such as `APPPDB` |
+| `user` | `postgres`, `root` or `system` | See "Rights for the backup user" in the README |
 | `password_env` | none | Name of the variable that holds the password |
 | `sslmode` | none | `disable`, `prefer`, `require`, `verify-ca` or `verify-full`, with the same meaning for all engines |
 | `ssl_ca` | none | Certificate file of the authority to check the server's certificate with |
 | `maintenance_db` | `postgres` | PostgreSQL: database used to list the others |
-| `databases` | `all` | `all`, or a list of names |
-| `exclude` | `[template0, template1]` | Skipped when `databases` is `all`. The system databases of MySQL and MariaDB are always skipped |
+| `directory` | `DATA_PUMP_DIR` | Oracle: the directory object that exports pass through. See [Oracle Database](oracle.md#the-way-of-the-files) |
+| `databases` | `all` | `all`, or a list of names. For Oracle, these are schemas |
+| `exclude` | `[template0, template1]` | Skipped when `databases` is `all`. The system databases and schemas of the others are always skipped |
 
-`host` and `port` also tell the backups of different servers apart when they share a folder or a
+`host` and `port` (for Oracle, also `service`) tell the backups of different servers apart when they share a folder or a
 bucket. If you change them, the older backups are kept as those of another server and no longer
 pruned. Delete them with `backup-guard delete` when you are ready.
 
@@ -49,11 +51,11 @@ A standby works as a source, for dumps and for physical backups.
 | `require_mount` | none | Refuse to run when this folder is not a mounted file system, so an unmounted disk does not fill the system disk |
 | `compress` | `6` | `0` to `9` for gzip, or with `pg_dump` 16 and newer a method such as `zstd:3` or `lz4` |
 | `include_globals` | `true` | Also save users, roles and their rights in `globals.sql` |
-| `include_role_passwords` | `false` | Put password hashes in `globals.sql`. Needs a superuser for PostgreSQL |
-| `count_rows_max` | `1000000` | Tables at or below this estimated size are counted on the server. For PostgreSQL, restore tests compare exactly these. For MySQL and MariaDB, all rows are counted in the dump itself, and this is a check that the dump has what the server has. `0` turns it off |
+| `include_role_passwords` | `false` | Put password hashes in `globals.sql`. Needs a superuser for PostgreSQL. Not possible for Oracle 23 and newer |
+| `count_rows_max` | `1000000` | Tables at or below this estimated size are counted on the server. For PostgreSQL, restore tests compare exactly these. For the others, all rows are counted in the dump itself, and this is a check that the dump has what the server has. `0` turns it off |
 | `reverify_every` | `7d` | `run` reads each kept backup again this often. `null` turns it off |
 | `timeout` | `1d` | A dump that runs longer is stopped, and the backup fails |
-| `lock_timeout` | `10m` | How long to wait for a table that someone else has locked |
+| `lock_timeout` | `10m` | How long to wait for a table that someone else has locked. Not used for Oracle, whose exports do not wait for locks |
 | `mysqldump_args` | `[]` | Extra arguments for every `mysqldump` or `mariadb-dump`, e.g. `["--ignore-table=audit_log"]`. Only arguments that cannot spoil the backup are accepted; the error message lists them |
 | `block_ddl` | `false` | MySQL and MariaDB: `CREATE`, `ALTER` and `DROP` wait on the whole server while a database is dumped. See [MySQL and MariaDB](mysql.md#changes-to-tables-during-a-dump) |
 | `pg_dump_args` | `[]` | Extra arguments for every `pg_dump`, e.g. `["--exclude-table-data=audit.*"]`. Arguments that would leave out all data or change the format are refused |
@@ -108,7 +110,7 @@ no setting changes.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | |
-| `target` | required | Connection string of a **scratch** server of the same kind, not older than the source, such as `host=scratch-db user=root`. For MySQL and MariaDB the keys are `host`, `port`, `user`, `password`, `sslmode` and `ssl_ca`, or write `mysql://user@host:port`. Databases named `backup_guard_rt_*` are created and dropped there |
+| `target` | required | Connection string of a **scratch** server of the same kind, not older than the source, such as `host=scratch-db user=root`. For MySQL and MariaDB the keys are `host`, `port`, `user`, `password`, `sslmode` and `ssl_ca`, or write `mysql://user@host:port`. For Oracle, `service` is needed and `directory` possible, or write `oracle://user@host:port/service`. Databases named `backup_guard_rt_*` are created and dropped there |
 | `password_env` | none | Variable holding the scratch server's password |
 | `every` | `1d` | How often `run` tests the newest backup. After a failure it tests again in the next run |
 | `row_count_tolerance` | `0.25` | Allowed difference for tables that were not counted exactly |
@@ -120,7 +122,7 @@ no setting changes.
 | `checks` | `[]` | SQL checks, see below |
 
 The scratch server needs the extensions that your databases use, and a user who may create
-databases ([for MySQL and MariaDB](mysql.md#the-scratch-server), an administrator). It holds a full copy of your data during the test, so protect it like the original.
+databases (an administrator [for MySQL and MariaDB](mysql.md#the-scratch-server); [for Oracle](oracle.md#the-scratch-server), see there). It holds a full copy of your data during the test, so protect it like the original.
 
 Each check runs in the restored copy of `database`. It passes when the first column of the first
 row is true.

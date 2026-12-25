@@ -10,7 +10,7 @@ this repository, not in a public issue.
 - Passwords and keys are read from environment variables (or `~/.pgpass` for PostgreSQL), never from the config
   file. A password inside `restore_test.target` or `--to` is taken out before a program is started.
 - They reach `pg_dump` and the others through the environment, and `mysqldump` and the others
-  through a nameless temporary file, so `ps` does not show them. Those programs do not get the
+  through a nameless temporary file, so `ps` does not show them. For Oracle, no program is started. Those programs do not get the
   SMTP, Slack or S3 secrets.
 - They are masked in logs, alerts, manifests and error messages.
 - Off-site copies are encrypted for public keys. The secret key is only needed to read them.
@@ -19,9 +19,11 @@ this repository, not in a public issue.
 
 - Backups hold everything in your databases. Folders are created as `0700`, files as `0600`. Local
   copies are not encrypted: use an encrypted disk if someone could take it.
+- For Oracle, each export exists for a short time as a file on the database server, where everyone
+  who may read the directory object can read it. It is deleted afterwards, also when a backup fails.
 - The HTML report, `status.json` and the metrics file are readable for every user. They contain
   names of databases, tables and servers, sizes, and error messages, but no rows.
-- `globals.sql` has no password hashes unless you ask for them. For MySQL and MariaDB, the accounts
+- `globals.sql` has no password hashes unless you ask for them. For MySQL, MariaDB and Oracle, the accounts
   in it are locked then, so that nobody can sign in without a password after a restore. A physical backup always
   contains them.
 

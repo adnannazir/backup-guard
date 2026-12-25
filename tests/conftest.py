@@ -11,7 +11,7 @@ import pytest
 from backup_guard import secrets
 from backup_guard.manifest import RUN_ID_FORMAT, Run
 
-from . import clusters, mysql_servers
+from . import clusters, mysql_servers, oracle_servers
 
 CONTENT = b"0123456789"
 
@@ -89,6 +89,7 @@ def pytest_collection_modifyitems(items):
     for marker, reason in (
         ("integration", clusters.why_not()),
         ("mysql", mysql_servers.why_not()),
+        ("oracle", oracle_servers.why_not()),
     ):
         for item in items:
             if reason and marker in item.keywords:

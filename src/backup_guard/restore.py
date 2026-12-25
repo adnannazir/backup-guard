@@ -81,7 +81,7 @@ def restore_logical(
     rules = RestoreTestConfig(target="unused")
     checks = [
         row_check(engine, server, new_name, entry, tables, rules),
-        object_check(engine, server, new_name, entry, {}),
+        object_check(engine, server, new_name, entry, loaded.left_out),
     ]
     for check in (c for c in checks if c):
         if not check["ok"]:
