@@ -18,21 +18,13 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from .config import SourceConfig
+from .secrets import child_env, mask, register
 
 log = logging.getLogger(__name__)
-
-_PASSWORD_IN_CONNINFO = re.compile(r"(password\s*=\s*)('[^']*'|\S+)", re.IGNORECASE)
-_PASSWORD_IN_URL = re.compile(r"(postgres(?:ql)?://[^:/@\s]+:)([^@\s]+)(@)")
 
 
 class PgToolError(Exception):
     """A client tool exited with an error."""
-
-
-def mask(text: str) -> str:
-    """Hide passwords inside connection strings before logging them."""
-    text = _PASSWORD_IN_CONNINFO.sub(r"\1***", text)
-    return _PASSWORD_IN_URL.sub(r"\1***\3", text)
 
 
 def find_tool(name: str) -> str:
@@ -53,7 +45,7 @@ class Endpoint:
         return Endpoint(make_conninfo(self.conninfo, dbname=dbname), self.password)
 
     def env(self) -> dict[str, str]:
-        env = dict(os.environ)
+        env = child_env()
         if self.password is not None:
             env["PGPASSWORD"] = self.password
         return env
@@ -77,6 +69,7 @@ def _password_from(env_name: str | None) -> str | None:
     value = os.environ.get(env_name)
     if value is None:
         raise PgToolError(f"password variable {env_name} is not set")
+    register(value)
     return value
 
 
@@ -93,10 +86,23 @@ def source_endpoint(source: SourceConfig) -> Endpoint:
     return Endpoint(make_conninfo("", **params), _password_from(source.password_env))
 
 
-def target_endpoint(conninfo: str, password_env: str | None) -> Endpoint:
-    return Endpoint(
-        make_conninfo(conninfo, application_name="pgbackup-guard"), _password_from(password_env)
-    )
+def target_endpoint(conninfo: str, password_env: str | None = None) -> Endpoint:
+    """Endpoint from a libpq connection string.
+
+    A password written inside the string is taken out of it, because the string ends up on
+    the command line of pg_restore, where every user of the machine can read it.
+    """
+    try:
+        params = conninfo_to_dict(conninfo)
+    except psycopg.Error as exc:
+        raise PgToolError(f"not a valid connection string: {mask(str(exc)).strip()}") from None
+    if params.pop("sslpassword", None):
+        raise PgToolError("sslpassword is not supported in a connection string: `ps` would show it")
+    embedded = params.pop("password", None)
+    password = _password_from(password_env) if password_env else embedded
+    register(password)
+    params["application_name"] = "pgbackup-guard"
+    return Endpoint(make_conninfo("", **params), password)
 
 
 def run_tool(
@@ -104,19 +110,26 @@ def run_tool(
 ) -> str:
     """Run a client tool. Returns stdout text when not redirected."""
     tool = find_tool(args[0])
+    name = os.path.basename(args[0])
     cmd = [tool, *args[1:]]
     log.debug("running %s", mask(" ".join(cmd)))
-    proc = subprocess.run(
-        cmd,
-        env=endpoint.env(),
-        stdout=stdout if stdout is not None else subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=endpoint.env(),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout if stdout is not None else subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise PgToolError(f"{name} was stopped after {timeout:g} seconds (timeout)") from None
+    err = mask(proc.stderr.decode(errors="replace").strip()) if proc.stderr else ""
     if proc.returncode != 0:
-        err = proc.stderr.decode(errors="replace").strip() if proc.stderr else ""
-        raise PgToolError(f"{args[0]} failed (exit {proc.returncode}): {mask(err)[-2000:]}")
+        raise PgToolError(f"{name} failed (exit {proc.returncode}): {err[-2000:]}")
+    if err:  # it worked, but had something to say, for example about circular foreign keys
+        log.warning("%s: %s", name, err[-2000:])
     if stdout is None and proc.stdout is not None:
         return proc.stdout.decode(errors="replace")
     return ""

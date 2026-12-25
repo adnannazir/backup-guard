@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import signal
 import sys
@@ -27,6 +28,7 @@ from .pgtools import PgToolError, server_info, source_endpoint, target_endpoint,
 from .report import render_text, write_report
 from .restore_test import RestoreTestError, run_restore_test
 from .retention import apply_prune, plan_prune
+from .secrets import MaskFilter
 from .status import check_health, restore_test_due
 from .verify import verify_run
 
@@ -43,6 +45,8 @@ def _setup_logging(verbose: bool, quiet: bool) -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
         stream=sys.stderr,
     )
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(MaskFilter())
 
 
 class Ctx:
@@ -82,6 +86,8 @@ pass_ctx = click.make_pass_decorator(Ctx)
 def main(ctx: click.Context, config_path: Path, verbose: bool, quiet: bool) -> None:
     """PostgreSQL backups that prove they can be restored."""
     _setup_logging(verbose, quiet)
+    # Backups hold everything in your databases: files are for the backup user only.
+    os.umask(0o077)
     ctx.obj = Ctx(config_path)
 
 

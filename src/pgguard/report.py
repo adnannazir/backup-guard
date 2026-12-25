@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from jinja2 import Environment, PackageLoader, select_autoescape
+from jinja2 import Environment, PackageLoader
 
 from . import __version__
 from .durations import human_duration, human_size
@@ -72,7 +72,7 @@ def render_text(health: Health) -> str:
 
 
 def render_html(health: Health, label: str = "") -> str:
-    env = Environment(loader=PackageLoader("pgguard", "templates"), autoescape=select_autoescape())
+    env = Environment(loader=PackageLoader("pgguard", "templates"), autoescape=True)
     template = env.get_template("report.html.j2")
     return template.render(
         health=health,
@@ -87,8 +87,12 @@ def render_html(health: Health, label: str = "") -> str:
 
 
 def write_report(health: Health, path: Path, label: str = "") -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Write the page and status.json, readable by a web server running as another user."""
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True)
+        path.parent.chmod(0o755)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(render_html(health, label))
+    tmp.chmod(0o644)
     tmp.replace(path)
-    write_json_atomic(path.with_name("status.json"), health.as_dict())
+    write_json_atomic(path.with_name("status.json"), health.as_dict(), mode=0o644)

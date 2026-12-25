@@ -4,6 +4,7 @@ import os
 import smtplib
 import ssl
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 
 TIMEOUT = 20
 
@@ -13,6 +14,8 @@ def build_message(cfg, event) -> EmailMessage:
     msg["Subject"] = event.subject
     msg["From"] = cfg.sender
     msg["To"] = ", ".join(cfg.to)
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid("pgguard")
     msg.set_content(event.text())
     return msg
 

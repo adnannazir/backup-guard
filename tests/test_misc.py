@@ -4,8 +4,8 @@ import pytest
 
 from pgguard.lock import LockBusy, StorageLock
 from pgguard.manifest import Run, find_run, list_runs, sha256_file
-from pgguard.pgtools import mask
 from pgguard.restore_test import scratch_name
+from pgguard.secrets import mask
 
 
 def test_mask_hides_passwords():

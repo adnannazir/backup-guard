@@ -13,8 +13,16 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
+from . import secrets
 from .durations import parse_duration
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -25,7 +33,8 @@ class ConfigError(Exception):
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # Values may come from ${SECRET} variables, so they must never show up in error messages.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
 class SourceConfig(_Strict):
@@ -186,6 +195,23 @@ def expand_env(value: object) -> object:
     return value
 
 
+def _register_secrets(cfg: Config) -> None:
+    alerts = cfg.alerts
+    secrets.register_env(cfg.source.password_env)
+    if cfg.restore_test:
+        secrets.register_env(cfg.restore_test.password_env)
+    if alerts.email:
+        secrets.register_env(alerts.email.password_env)
+    if alerts.slack:
+        secrets.register_env(alerts.slack.webhook_env)
+        secrets.register(alerts.slack.webhook_url)
+    if alerts.webhook:
+        for value in alerts.webhook.headers.values():
+            secrets.register(value)
+    if alerts.ping:
+        secrets.register(alerts.ping.url)
+
+
 def load_config(path: str | Path) -> Config:
     path = Path(path)
     if not path.is_file():
@@ -195,8 +221,12 @@ def load_config(path: str | Path) -> Config:
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path}: not valid YAML: {exc}") from exc
     try:
-        return Config.model_validate(expand_env(raw))
-    except ConfigError:
-        raise
-    except Exception as exc:  # pydantic.ValidationError
-        raise ConfigError(f"{path}: {exc}") from exc
+        cfg = Config.model_validate(expand_env(raw))
+    except ValidationError as exc:
+        lines = [
+            f"{'.'.join(str(part) for part in err['loc']) or 'config'}: {err['msg']}"
+            for err in exc.errors(include_url=False, include_input=False, include_context=False)
+        ]
+        raise ConfigError(f"{path}: " + "; ".join(lines)) from None
+    _register_secrets(cfg)
+    return cfg

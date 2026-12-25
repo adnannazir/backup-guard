@@ -11,6 +11,7 @@ import socket
 from dataclasses import asdict, dataclass, field
 
 from ..config import AlertsConfig
+from ..secrets import mask
 from .email import send_email
 from .ping import send_ping
 from .slack import send_slack
@@ -33,7 +34,8 @@ class Event:
     def subject(self) -> str:
         state = "OK" if self.ok else "FAILED"
         prefix = f"[{self.label}] " if self.label else ""
-        return f"{prefix}pgbackup-guard {state}: {self.title}"
+        # One line, always: a line break would make the email library refuse the message.
+        return " ".join(f"{prefix}pgbackup-guard {state}: {self.title}".split())
 
     def text(self) -> str:
         lines = [self.subject, ""]
@@ -53,6 +55,8 @@ def notify(cfg: AlertsConfig, event: Event, force: bool = False) -> list[str]:
     """Send an event to every configured channel. Returns channel errors."""
     if not event.label:
         event.label = cfg.label
+    event.title = mask(event.title)
+    event.details = [mask(d) for d in event.details]
     errors: list[str] = []
     loud = force or not event.ok or cfg.notify_on_success
 
@@ -62,7 +66,7 @@ def notify(cfg: AlertsConfig, event: Event, force: bool = False) -> list[str]:
             log.info("alert sent via %s", name)
         except Exception as exc:
             log.error("alert via %s failed: %s", name, exc)
-            errors.append(f"{name}: {exc}")
+            errors.append(mask(f"{name}: {exc}"))
 
     if cfg.ping and event.kind in {"backup", "cycle", "test"}:
         attempt("ping", send_ping, cfg.ping, event)
