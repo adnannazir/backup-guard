@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+### Fixed
+
+- MySQL and MariaDB: the backup failed when an account was dropped while the accounts were being
+  read. They are now read again.
+
 ## 0.3.0
 
 Backups of **MySQL** (8.0 to 26.10) and **MariaDB** (10.11 to 12.3). Configs for PostgreSQL work as

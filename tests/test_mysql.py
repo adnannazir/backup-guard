@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from backup_guard import secrets
+from backup_guard import mysql, secrets
 from backup_guard.backup import run_backup
 from backup_guard.config import Config
 from backup_guard.manifest import sha256_file
@@ -65,8 +65,9 @@ def names(source, scratch, worker_id):
     for server in (source, scratch):
         server.drop(*(n for n in given))
         for user, host in server.run("select user, host from mysql.user"):
-            if user in given:
-                server.run(f"drop user {quote(user)}@{quote(host)}")
+            if user in given:  # a role of MariaDB has no host
+                what = "user" if host else "role"
+                server.run(f"drop {what} {quote(user)}" + (f"@{quote(host)}" if host else ""))
 
 
 @pytest.fixture
@@ -491,6 +492,28 @@ def test_rights_that_come_from_a_role(tmp_path, source, scratch, shop, names):
         proven(cfg)
     finally:
         source.run(f"drop role {role}")
+
+
+@pytest.mark.parametrize("moment", ["show create user", "show grants for"])
+def test_account_dropped_while_they_are_read(source, names, monkeypatch, moment):
+    """That happens on a live server, and must not spoil the backup."""
+    leaving, staying = names("leaving"), names("staying")
+    source.run(f"create user {leaving}@'%'", f"create user {staying}@'%'")
+    real = mysql.query
+
+    def query(conn, sql, *args):
+        if sql.startswith(f"{moment} `{leaving}`") and leaving in accounts():
+            source.run(f"drop user {leaving}@'%'")
+        return real(conn, sql, *args)
+
+    def accounts():
+        return {user for user, _ in source.run("select user, host from mysql.user")}
+
+    monkeypatch.setattr(mysql, "query", query)
+    with source.connect() as conn:
+        statements = "\n".join(mysql.all_accounts(conn, source.mariadb, True))
+    assert leaving not in accounts() and leaving not in statements
+    assert statements.count(staying) == 2  # the account and its rights
 
 
 @pytest.mark.parametrize("passwords", [True, False])

@@ -7,6 +7,7 @@ import io
 import logging
 import re
 import shutil
+import time
 import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -210,6 +211,35 @@ def _without_password(statement: str) -> str:
     return text if " ACCOUNT LOCK" in text else text + " ACCOUNT LOCK"
 
 
+# What the servers answer when they are asked about an account that does not exist.
+_NO_SUCH_ACCOUNT = (1133, 1141, 1396)
+
+
+def _accounts(conn: Any) -> set[tuple]:
+    return set(query(conn, "select user, host from mysql.user"))
+
+
+def all_accounts(conn: Any, mariadb: bool, passwords: bool, attempts: int = 10) -> list[str]:
+    """The statements that create all accounts and give them their rights.
+
+    Accounts are read one after the other. When one is dropped meanwhile, what was read so far may
+    still speak of it, so everything is read again.
+    """
+    for attempt in range(1, attempts + 1):
+        before = _accounts(conn)
+        try:
+            statements = list(_account_statements(conn, mariadb, passwords))
+        except mysql_errors() as exc:
+            if exc.args[0] not in _NO_SUCH_ACCOUNT or not before - _accounts(conn):
+                raise
+        else:
+            if not before - _accounts(conn):
+                return statements
+        log.info("  an account was dropped while they were read, starting again")
+        time.sleep(0.1 * attempt)
+    raise ToolError("cannot read the accounts: some are dropped all the time")
+
+
 def _account_statements(conn: Any, mariadb: bool, passwords: bool) -> Iterator[str]:
     def show(sql: str) -> list[str]:
         return [row[0] for row in query(conn, sql)]
@@ -348,7 +378,7 @@ class MySQL(Engine):
                         "-- Without passwords, so new accounts are locked. For each one you need:\n"
                         "--   ALTER USER ... IDENTIFIED BY '...' ACCOUNT UNLOCK;\n"
                     )
-                for statement in _account_statements(conn, self.mariadb, passwords):
+                for statement in all_accounts(conn, self.mariadb, passwords):
                     fh.write(f"{statement};\n")
                 fh.write(ACCOUNTS_END.decode() + "\n")
         except mysql_errors() as exc:
