@@ -1,0 +1,84 @@
+# How it works
+
+## The cycle
+
+`pgguard run` does this, one run at a time per storage folder:
+
+1. **Back up.** Each database is dumped into a `.partial` folder. Rows are counted in the same
+   snapshot that `pg_dump` uses, so the numbers describe exactly what is in the dump. When a
+   physical backup is due, `pg_basebackup` copies the cluster.
+2. **Verify.** Files are forced to disk, hashed and read back. The folder gets its final name only
+   when everything is written, so half a backup never looks like a whole one.
+3. **Look at older backups again.** Any that were not checked for a week are read again, to find
+   damaged disks before you need the backup.
+4. **Restore-test** the new backup when a test is due, or when the last one failed.
+5. **Copy off-site** every good backup that is not there yet.
+6. **Prune**, then write the report and the metrics, and send alerts.
+
+## Files
+
+```
+/var/backups/pg/
+  2026-12-15T020000Z/          a run, named after its start (UTC)
+    manifest.json              what was backed up, sizes, checksums, results of all checks
+    globals.sql                roles and tablespaces
+    shop.dump                  one pg_dump archive per database
+  2026-12-15T021500Z/          a physical run
+    manifest.json
+    base.tar.gz  pg_wal.tar.gz  backup_manifest
+  state/                       latest restore test and off-site copy, per server
+```
+
+Off-site, each run is a folder with the same files (ending in `.age` when encrypted), the full
+manifest as `run-manifest.json`, and a small `manifest.json` that is uploaded last. A folder
+without it is an unfinished upload and does not count.
+
+## When something is deleted, and when not
+
+Retention keeps the newest good backup of each of the last N days, weeks and months **that have
+one**, so backups do not expire while the job is stopped. Each server and each kind of backup is
+counted separately. On top of that:
+
+| Situation | What happens |
+| --- | --- |
+| The newest backup failed or is damaged | Nothing is deleted |
+| The last restore test failed | Nothing is deleted |
+| A backup is dated in the future (wrong clock) | Nothing is deleted |
+| No good backup exists | Nothing is deleted |
+| The newest good backup, and the newest one that passed a restore test | Always kept |
+| A backup fails a later check | Reported. It does not take the place of a good one, but stays as long as it would have stayed undamaged, because part of it may be the only copy of something |
+| The manifest cannot be read | Reported, never deleted automatically |
+| Files of a kept backup are missing | Counts as damaged, whatever the manifest says |
+| Off-site copies | Deleted only when there is no problem at all, here or off-site |
+
+A deletion renames the folder first, so an interrupted one cannot leave something that looks like
+a backup.
+
+## What a restore test proves
+
+**Dumps** are restored into a server you name. It must not be the server being backed up; that is
+checked with the server's start time, not its address. For each database:
+
+- the file matches its checksum, and `pg_restore` finishes without errors
+- every table is there
+- row counts are equal, for tables up to `count_rows_max` rows. Larger tables are compared with
+  PostgreSQL's own estimate, with a tolerance
+- the numbers of indexes, constraints, views, sequences, functions, triggers, extensions and large
+  objects are equal
+- your SQL checks return true
+
+Ownership and grants are not restored in the test, because the roles do not exist there.
+
+**Physical backups** are unpacked on the machine where pgguard runs and started there. The copy
+gets a configuration of its own: no network, no WAL archiving, no replication, no preloaded
+libraries, and its tablespaces in new folders. Then:
+
+- every file matches `backup_manifest`, and `pg_verifybackup` accepts the files and the WAL
+- the server starts and replays the WAL, and every database opens
+- your SQL checks return true
+- `pg_checksums` finds every page good, if the cluster uses data checksums
+
+This needs the server programs of the same major version, and free space for the unpacked cluster.
+
+**What no test proves:** that the data was right before the backup. Use SQL checks for facts you
+know about your data, such as "the newest order is less than a day old".

@@ -3,27 +3,27 @@
 **PostgreSQL backups that prove they can be restored.**
 
 [![CI](https://github.com/adnannazir/pgbackup-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/adnannazir/pgbackup-guard/actions/workflows/ci.yml)
-![PostgreSQL 14 to 17](https://img.shields.io/badge/PostgreSQL-14%20%7C%2015%20%7C%2016%20%7C%2017-336791)
+![PostgreSQL 14 to 19](https://img.shields.io/badge/PostgreSQL-14%20to%2019-336791)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-pgbackup-guard backs up your PostgreSQL databases, checks every file, **restores the newest
-backup into a scratch server and checks the data**, deletes old backups safely, and tells you
-by email, Slack or webhook the moment anything goes wrong.
+pgbackup-guard backs up your PostgreSQL server, **restores the newest backup in a scratch
+place and checks the data**, copies it encrypted to S3 storage, deletes old backups safely, and
+tells you the moment anything goes wrong.
 
-<!-- Add a screenshot of the demo report here: ![Status report](docs/report.png) -->
+![Status report of the demo: healthy, restore tests passed, encrypted off-site copies](docs/report.png)
 
 ## Why
 
-- **A backup you never restored is a guess.** Files can be truncated, corrupted, or missing a
-  table, and you only find out on the worst day. pgbackup-guard restores on a schedule and
-  tells you how long it took.
-- **Cleanup scripts delete the wrong things.** Retention here never touches your last good
-  backup, and stops deleting entirely when the newest backup failed.
-- **Silent failures are the dangerous ones.** If the job stops running, a separate stale check
-  still alerts you.
+- **A backup you never restored is a guess.** Files can be truncated, corrupted or missing a
+  table, and you find out on the worst day. pgbackup-guard restores on a schedule, compares row
+  counts with the source, and tells you how long it took.
+- **Clean-up scripts delete the wrong things.** Retention here never touches your last good
+  backup, and stops deleting altogether when something looks wrong.
+- **Silent failures are the dangerous ones.** If the job stops running, hangs or crashes, you
+  still get an alert.
 
-## Try it in 60 seconds
+## Try it in two minutes
 
 ```bash
 git clone https://github.com/adnannazir/pgbackup-guard
@@ -31,13 +31,14 @@ cd pgbackup-guard/demo
 docker compose up --build
 ```
 
-This starts a source database with fake shop data, a scratch server for restore tests, a fake
-mail inbox, and pgbackup-guard backing up every 2 minutes.
+This starts a database with generated shop data, a scratch server, a test mail inbox, and
+pgbackup-guard making a backup every 2 minutes.
 
 | Open | What you see |
 | --- | --- |
-| http://localhost:8080 | The status report: backups, sizes, restore test results |
+| http://localhost:8080 | The status report |
 | http://localhost:8025 | The alert inbox |
+| http://localhost:9748/metrics | Prometheus metrics |
 
 Then break a backup on purpose and watch the alert arrive:
 
@@ -45,64 +46,55 @@ Then break a backup on purpose and watch the alert arrive:
 ./break-backup.sh
 ```
 
+To see encrypted off-site copies as well, start it with a local S3 server:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
+```
+
 ## What it does
 
 | | |
 | --- | --- |
-| **Backup** | `pg_dump` in custom format for each database, plus roles from `pg_dumpall --globals-only` |
-| **Exact row counts** | Tables up to 1M rows (configurable) are counted inside the same snapshot `pg_dump` uses, so the restore test can compare exact numbers |
-| **Checksums** | SHA-256 for every file, and a JSON manifest per run |
-| **Verify** | Re-hashes files and confirms `pg_restore` can read every dump |
-| **Restore test** | Restores into a scratch server, checks all tables came back, compares row counts, runs your own SQL checks, then drops the copy |
-| **Retention** | Keep N daily, weekly and monthly backups. Never deletes the newest good backup; pauses when the newest run failed |
-| **Alerts** | Email (SMTP), Slack, generic JSON webhook, and healthchecks.io-style pings |
-| **Stale check** | Alerts when the newest good backup is older than you allow, even if the job never ran |
-| **Report** | `pgguard status` in the terminal, a static HTML page, `status.json`, and a daily summary |
-| **Safety** | One run at a time (lock file), free-space check before starting, client version check, passwords only from the environment and masked in logs |
+| **Database dumps** | `pg_dump` in custom format for each database, plus roles from `pg_dumpall` |
+| **Whole-cluster copies** | `pg_basebackup` with the WAL it needs, for fast recovery of everything at once |
+| **Verify** | SHA-256 of every file; `pg_restore` must read each dump; every file of a cluster copy must match PostgreSQL's own `backup_manifest`. Kept backups are read again every week |
+| **Restore test** | Dumps are restored into a scratch server: every table, exact row counts taken in the same snapshot as the dump, indexes, constraints, functions, and your own SQL checks. Cluster copies are started in isolation, opened, and checked page by page |
+| **Off-site copy** | Any S3-compatible storage. Encrypted before it leaves with a public key, so the secret key does not have to be on the backup server. The off-site copy can be restore-tested too |
+| **Retention** | Daily, weekly and monthly, separately for dumps, cluster copies and off-site copies |
+| **Restore** | One command for a database or a cluster, always into something new. It never overwrites |
+| **Alerts** | Email, Slack, JSON webhook, healthchecks.io-style ping |
+| **Monitoring** | Terminal status, HTML page, JSON, Prometheus metrics |
 
-## How it works
-
-1. `pgguard run` backs up each database into a new folder named after the start time (UTC).
-2. Every file gets a checksum in `manifest.json`; the folder only gets its final name once complete.
-3. When a restore test is due, the newest good backup is restored into the scratch server and checked.
-4. Old backups are pruned by the retention rules.
-5. Problems are sent to your alert channels; the HTML report is refreshed.
-
-```
-/var/backups/pg/
-  2026-12-15T020000Z/
-    manifest.json      what was backed up, sizes, checksums, verify and restore-test results
-    globals.sql        roles and tablespaces
-    shop.dump          one pg_dump custom-format file per database
-  restore-test-latest.json
-```
-
-Every dump is a standard `pg_dump` file, so you can always restore by hand without this tool:
-
-```bash
-pg_restore -d shop_copy /var/backups/pg/2026-12-15T020000Z/shop.dump
-```
+Nothing is locked in: the files are ordinary `pg_dump` archives, `pg_basebackup` tar files and
+[age](https://age-encryption.org) files, so you can
+[restore by hand](docs/restore.md#without-pgbackup-guard) without this tool.
 
 ## Install
 
-**Docker** (client tools included; pick the major version of your servers or newer):
+**Docker.** The image holds the PostgreSQL programs. Choose the major version of your server:
 
 ```bash
-docker build --build-arg PG_MAJOR=16 -t pgbackup-guard .
+docker build --build-arg PG_MAJOR=17 -t pgbackup-guard .
 docker run --rm -v ./pgguard.yml:/etc/pgguard/pgguard.yml:ro \
-  -v /var/backups/pg:/var/lib/pgguard/backups -e SOURCE_PASSWORD pgbackup-guard run
+  -v pgguard-backups:/var/lib/pgguard/backups \
+  -e SOURCE_PASSWORD -e SCRATCH_PASSWORD pgbackup-guard run
 ```
 
-**pip** (needs `pg_dump`, `pg_dumpall` and `pg_restore` on the PATH):
+**pip.** Needs the PostgreSQL client programs on the PATH:
 
 ```bash
-pip install git+https://github.com/adnannazir/pgbackup-guard
+pip install "pgbackup-guard[all] @ git+https://github.com/adnannazir/pgbackup-guard"
 pgguard -c /etc/pgguard/pgguard.yml doctor
 ```
 
-Run it from [cron](examples/cron), a [systemd timer](examples/systemd), a
-[Kubernetes CronJob](examples/kubernetes-cronjob.yml), or as a long-running container with
-`pgguard schedule`.
+Leave out `[all]` if you need neither S3 nor encryption. Run it as an ordinary user such as
+`postgres`, not as root.
+
+`pgguard doctor` checks the config, connections, rights, versions, disk and alert channels before
+the first real run. Then start `pgguard run` from [cron](examples/cron), a
+[systemd timer](examples/systemd) or a [Kubernetes CronJob](examples/kubernetes-cronjob.yml), or
+keep `pgguard schedule` running in a container.
 
 ## Configuration
 
@@ -110,20 +102,17 @@ Run it from [cron](examples/cron), a [systemd timer](examples/systemd), a
 source:
   host: db.example.internal
   user: backup_user
-  password_env: SOURCE_PASSWORD   # or PGPASSWORD / ~/.pgpass; never in this file
-  databases: all                  # or [shop, analytics]
+  password_env: SOURCE_PASSWORD     # name of a variable; passwords never go in this file
+  databases: all                    # or [shop, analytics]
 
 backup:
   storage: /var/backups/pg
   min_free_space_gb: 20
 
-retention:
-  daily: 7
-  weekly: 4
-  monthly: 6
+retention: {daily: 7, weekly: 4, monthly: 6}
 
 restore_test:
-  target: host=scratch-db user=postgres dbname=postgres   # never production
+  target: host=scratch-db user=postgres dbname=postgres   # another server, never production
   password_env: SCRATCH_PASSWORD
   every: 1d
   checks:
@@ -131,71 +120,87 @@ restore_test:
       database: shop
       sql: select max(created_at) > now() - interval '24 hours' from orders
 
+physical:                           # optional: copies of the whole cluster
+  every: 1w
+
+remote:                             # optional: off-site copies
+  bucket: my-backups
+  prefix: shop-prod
+  region: eu-central-1
+  encryption:
+    recipients: [age1...]           # from `pgguard keygen`; keep the secret key elsewhere
+
 alerts:
   label: shop-prod
-  email: {smtp_host: smtp.example.com, smtp_port: 587, starttls: true,
-          username: alerts@example.com, password_env: SMTP_PASSWORD, to: [ops@example.com]}
   slack: {webhook_env: SLACK_WEBHOOK_URL}
   ping: {url: "https://hc-ping.com/your-uuid"}
-  stale_after_hours: 26
 ```
 
-Any value can read the environment with `${VAR}` or `${VAR:-default}`. See
-[docs/configuration.md](docs/configuration.md) for every option.
+Every option is in [docs/configuration.md](docs/configuration.md).
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `pgguard doctor [--send-test-alert]` | Checks config, connections, tool versions, disk space and alert channels |
-| `pgguard run` | Full cycle: backup, verify, restore test when due, prune, report. Use this from cron |
-| `pgguard backup` | Backup and verify only |
-| `pgguard verify [RUN] [--all]` | Re-check checksums and readability |
-| `pgguard restore-test [RUN]` | Restore and check a backup now |
-| `pgguard prune [--dry-run]` | Apply retention |
-| `pgguard status [--json]` | Health and backup list; exits 1 when something needs attention |
-| `pgguard check` | Alert if backups are stale or failing (run it hourly) |
-| `pgguard report [-o FILE] [--send]` | Write the HTML report and/or send a summary |
-| `pgguard schedule` | Run forever: cycle every `schedule.backup_every`, health check every 15 minutes |
+| `pgguard doctor` | Check everything before the first run. `--send-test-alert` tries the alert channels |
+| `pgguard run` | The full cycle: back up, verify, restore-test when due, copy off-site, prune, report |
+| `pgguard schedule` | Stay running and do the cycle on schedule |
+| `pgguard status` | Is everything fine? Exits 1 when it is not. Also `--json` |
+| `pgguard check` | Alert when backups are stale or failing. Run it hourly, apart from `run` |
+| `pgguard list [--remote]` | The backups here, or off-site |
+| `pgguard backup [--type physical]` | One backup now |
+| `pgguard verify [RUN] [--all] [--remote]` | Read the files again and compare checksums |
+| `pgguard restore-test [RUN] [--remote]` | Restore in a scratch place and check, now |
+| `pgguard restore [RUN] -d DB --to CONNINFO` | Restore one database into a new one |
+| `pgguard restore-cluster [RUN] -D FOLDER` | Unpack a cluster copy, ready to start |
+| `pgguard push`, `pgguard fetch [RUN] -o FOLDER` | Copy to, or bring back from, off-site storage |
+| `pgguard keygen -o FILE` | Make a key pair for encryption |
+| `pgguard prune [--dry-run] [--remote]` | Apply the retention rules |
+| `pgguard delete RUN` | Delete one backup, for example a damaged one |
+| `pgguard report`, `pgguard metrics` | Write the HTML page, print the metrics |
 
 Exit codes: `0` all good, `1` something failed, `2` config error, `3` another run is in progress.
 
-## Permissions for the backup user
+## Rights for the backup user
 
-A superuser works, but a dedicated role is better:
+A superuser works, but a role of its own is better:
 
 ```sql
 CREATE ROLE backup_user LOGIN PASSWORD '...';
-GRANT pg_read_all_data TO backup_user;   -- PostgreSQL 14+
+GRANT pg_read_all_data TO backup_user;
+ALTER ROLE backup_user REPLICATION;   -- only for physical backups
 ```
 
-Role passwords are left out of `globals.sql` (`--no-role-passwords`), so a non-superuser can
-back up roles. Set them again after a full rebuild.
+Physical backups also need a `replication` line for this user in `pg_hba.conf`. If you use row
+level security, add `BYPASSRLS`: without it the backup stops with an error instead of quietly
+saving only the rows this user may see.
 
-## When to use something else
+## Good to know
 
-pgbackup-guard makes logical backups (`pg_dump`). For very large databases, or when you need
-point-in-time recovery to any second, use physical backups with WAL archiving:
-[pgBackRest](https://pgbackrest.org), [Barman](https://pgbarman.org) or
-[WAL-G](https://github.com/wal-g/wal-g). Many teams run both: physical backups for fast
-recovery, and pgbackup-guard for proof that the data restores and for easy per-database copies.
+- **What is lost in a disaster:** everything since the last backup. There is no WAL archiving, so
+  you cannot recover to a chosen minute. If you need that, use
+  [pgBackRest](https://pgbackrest.org), [Barman](https://pgbarman.org) or
+  [WAL-G](https://github.com/wal-g/wal-g), which are also the better choice for very large
+  databases. pgbackup-guard can still run beside them as an independent, tested copy.
+- **Role passwords** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
+  Set them again after rebuilding a server from dumps. Physical backups contain them.
+- **Local backups are not encrypted**, only the off-site copies. Protect the storage folder and
+  its disk.
+
+## Documentation
+
+- [Configuration](docs/configuration.md): every option
+- [Restoring](docs/restore.md): what to do when you need a backup, with and without this tool
+- [How it works](docs/how-it-works.md): files, safety rules, what each test proves
+- [Monitoring](docs/monitoring.md): metrics and Prometheus alert rules
+- [Upgrading from 0.1](docs/upgrade-0.2.md)
+- [Security](SECURITY.md), [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md)
 
 ## Roadmap
 
-- Physical backups with `pg_basebackup` and `pg_verifybackup`
-- S3-compatible storage (AWS S3, MinIO, Backblaze B2)
-- Encryption before files leave the server
-- Prometheus metrics
-
-## Development
-
-```bash
-python -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev]'
-pytest                                  # unit tests
-PGGUARD_TEST_DSN="host=127.0.0.1 user=postgres password=postgres" pytest   # plus integration tests
-ruff check . && ruff format --check .
-```
+- WAL archiving and point-in-time recovery
+- Incremental physical backups (PostgreSQL 17 and newer)
+- Encryption of the local copies
 
 ## License
 

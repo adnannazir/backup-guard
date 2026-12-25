@@ -1,8 +1,10 @@
 # /etc/cron.d/pgbackup-guard
 # Full cycle every night at 02:15, a stale check every hour, and a summary every morning.
-# The password comes from /etc/pgguard/env (chmod 600), never from this file.
+# Passwords come from /etc/pgguard/env (chmod 600, owner postgres), never from this file.
+# That file needs "export" in front of each line: export SOURCE_PASSWORD=...
 SHELL=/bin/sh
 PGGUARD_CONFIG=/etc/pgguard/pgguard.yml
+PATH=/usr/local/bin:/usr/bin:/bin
 
 15 2 * * *  postgres  . /etc/pgguard/env && pgguard -q run
 5  * * * *  postgres  . /etc/pgguard/env && pgguard -q check

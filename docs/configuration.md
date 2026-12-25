@@ -5,11 +5,13 @@ change it with `-c PATH` or the `PGGUARD_CONFIG` environment variable. Unknown k
 so a typo is caught by `pgguard doctor` instead of being ignored.
 
 **Secrets never go in this file.** Every password is read from an environment variable that you
-name (`password_env`), or by libpq from `PGPASSWORD` / `~/.pgpass`. Any string value may also use
+name (`password_env`), or by libpq from `PGPASSWORD` or `~/.pgpass`. Any string value may also use
 `${VAR}` or `${VAR:-default}`.
 
-Durations (`every`, `backup_every`) use `s`, `m`, `h`, `d`, `w` and can be combined: `30m`,
-`1h30m`, `1d`, `1w`.
+Durations use `s`, `m`, `h`, `d`, `w` and can be combined: `30m`, `1h30m`, `1d`, `1w`.
+
+Working examples: [the demo](../demo/pgguard.demo.yml) and
+[the demo with off-site copies](../demo/pgguard.demo-offsite.yml).
 
 ## `source`: the server to back up
 
@@ -17,12 +19,22 @@ Durations (`every`, `backup_every`) use `s`, `m`, `h`, `d`, `w` and can be combi
 | --- | --- | --- |
 | `host` | `localhost` | Host name or socket folder |
 | `port` | `5432` | |
-| `user` | `postgres` | Needs `pg_read_all_data` (PG14+) or superuser, see the README |
+| `user` | `postgres` | See "Rights for the backup user" in the README |
 | `password_env` | none | Name of the variable that holds the password |
-| `sslmode` | none | Passed to libpq, e.g. `require`, `verify-full` |
+| `sslmode` | none | Passed to libpq, e.g. `verify-full` |
 | `maintenance_db` | `postgres` | Database used to list the others |
 | `databases` | `all` | `all`, or a list of names |
-| `exclude` | `[template0, template1]` | Skipped when `databases: all` |
+| `exclude` | `[template0, template1]` | Skipped when `databases` is `all` |
+
+`host` and `port` also tell the backups of different servers apart when they share a folder or a
+bucket. If you change them, the older backups are kept as those of another server and no longer
+pruned. Delete them with `pgguard delete` when you are ready.
+
+A standby works as a source, for dumps and for physical backups.
+
+## `logical`
+
+`true` by default. Set it to `false` to take physical backups only.
 
 ## `backup` (required)
 
@@ -30,16 +42,51 @@ Durations (`every`, `backup_every`) use `s`, `m`, `h`, `d`, `w` and can be combi
 | --- | --- | --- |
 | `storage` | required | Folder that holds one sub-folder per run |
 | `min_free_space_gb` | `1.0` | The run fails early if less space is free |
-| `compress` | `6` | `pg_dump` compression level, 0 to 9 |
-| `include_globals` | `true` | Also save roles and tablespaces (`globals.sql`, without role passwords) |
+| `require_mount` | none | Refuse to run when this folder is not a mounted file system, so an unmounted disk does not fill the system disk |
+| `compress` | `6` | `0` to `9` for gzip, or with `pg_dump` 16 and newer a method such as `zstd:3` or `lz4` |
+| `include_globals` | `true` | Also save roles and tablespaces in `globals.sql` |
+| `include_role_passwords` | `false` | Put password hashes in `globals.sql`. Needs a superuser |
 | `count_rows_max` | `1000000` | Tables at or below this estimated size are counted exactly, in the same snapshot as the dump. `0` turns it off |
-| `pg_dump_args` | `[]` | Extra arguments added to every `pg_dump` call |
+| `reverify_every` | `7d` | `run` reads each kept backup again this often. `null` turns it off |
+| `timeout` | `1d` | A `pg_dump` that runs longer is stopped, and the backup fails |
+| `lock_timeout` | `10m` | How long to wait for a table that someone else has locked |
+| `pg_dump_args` | `[]` | Extra arguments for every `pg_dump`, e.g. `["--exclude-table-data=audit.*"]`. Arguments that would leave out all data or change the format are refused |
+
+## `physical` (optional): copies of the whole cluster
+
+Leave the section out to take none. `physical: {}` turns it on with the defaults.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `every` | `1w` | `run` takes one when the last good one is this old |
+| `compress` | `6` | gzip level, `0` for none |
+| `checkpoint` | `spread` | `fast` starts at once, with a burst of writes on the server |
+| `max_rate` | none | Limit per second, e.g. `50M` |
+| `timeout` | `2d` | Stop a copy that runs longer |
+| `retention` | `{keep_last: 2, daily: 0, weekly: 4, monthly: 0}` | Same keys as `retention` below |
+| `restore_test` | on | See the next table |
+
+The user needs the `REPLICATION` attribute, a `replication` line in `pg_hba.conf`, and two free
+`max_wal_senders`.
+
+`physical.restore_test`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Needs the server programs of the same major version on this machine |
+| `every` | `1w` | |
+| `work_dir` | the storage folder | Where the copy is unpacked. Needs room for the uncompressed cluster |
+| `bin_dir` | found by itself | Folder with `postgres`, `pg_ctl`, `pg_verifybackup`, `pg_checksums` and `pg_controldata` |
+| `start_timeout` | `30m` | Time allowed for replaying the WAL |
+| `timeout` | `1d` | Limit for each checking program |
+| `checks` | `[]` | SQL checks, as below |
 
 ## `retention`
 
-Grandfather-father-son. A run is kept if it is one of the newest `keep_last` good runs, or the
-newest good run of one of the last `daily` days, `weekly` ISO weeks or `monthly` months that have
-backups. Everything else is deleted by `pgguard prune` (or the `run` and `schedule` commands).
+A backup is kept if it is one of the newest `keep_last` good ones, or the newest good one of one of
+the last `daily` days, `weekly` ISO weeks or `monthly` months (UTC) that have a backup.
+[How it works](how-it-works.md#when-something-is-deleted-and-when-not) lists the safety rules that
+no setting changes.
 
 | Key | Default |
 | --- | --- |
@@ -48,29 +95,27 @@ backups. Everything else is deleted by `pgguard prune` (or the `run` and `schedu
 | `weekly` | `4` |
 | `monthly` | `6` |
 
-Safety rules that no setting changes:
-
-- If the newest run failed, or failed verification, nothing is deleted.
-- Failed runs are deleted only once a newer good run exists.
-- Unfinished `.partial` folders are deleted only after a day.
-- Folders whose names are not run ids are never touched.
-
-## `restore_test` (optional)
+## `restore_test` (optional): for dumps
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | |
-| `target` | required | libpq connection string of a **scratch** server. Databases named `pgguard_rt_*` are created and dropped there |
+| `target` | required | Connection string of a **scratch** server, version 13 or newer and not older than the source. Databases named `pgguard_rt_*` are created and dropped there |
 | `password_env` | none | Variable holding the scratch server's password |
-| `every` | `1d` | How often `run` and `schedule` test the newest backup |
+| `every` | `1d` | How often `run` tests the newest backup. After a failure it tests again in the next run |
 | `row_count_tolerance` | `0.25` | Allowed difference for tables that were not counted exactly |
 | `row_count_min_rows` | `100` | Smaller tables are not compared by estimate |
-| `exact_count_max_rows` | `5000000` | Larger restored tables are not counted |
-| `keep_on_failure` | `false` | Keep the scratch database after a failed test, to look at it |
+| `exact_count_max_rows` | `5000000` | Larger tables are not counted after the restore, unless they were counted at backup time |
+| `keep_on_failure` | `false` | Keep the scratch database after a failed test, to look at it. It holds real data |
+| `timeout` | `1d` | Stop a `pg_restore` that runs longer |
+| `allow_same_server` | `false` | Allow `target` to be the server being backed up |
 | `checks` | `[]` | SQL checks, see below |
 
+The scratch server needs the extensions that your databases use, and a user who may create
+databases. It holds a full copy of your data during the test, so protect it like the original.
+
 Each check runs in the restored copy of `database`. It passes when the first column of the first
-row is true (or any truthy value).
+row is true.
 
 ```yaml
 checks:
@@ -80,33 +125,77 @@ checks:
            (select 1 from order_items i where i.order_id = o.id))
 ```
 
-## `alerts`
+## `remote` (optional): off-site copies in S3 storage
 
-Alerts go out when something fails. With `notify_on_success: true` they also go out on success.
-A ping URL is called after every backup, test and cycle, success or not.
+Needs the `s3` extra, and `encryption` for encrypted copies (`pip install 'pgbackup-guard[all]'`).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `label` | `""` | Added to every alert, e.g. `shop-prod` |
+| `bucket` | required | Must exist already |
+| `prefix` | `pgbackup-guard` | Folder in the bucket |
+| `endpoint_url` | AWS | For other services, e.g. `https://s3.example.com` |
+| `region` | none | |
+| `access_key_env`, `secret_key_env`, `session_token_env` | none | Names of the variables with the keys. Without them, boto3 looks in its usual places, such as an instance role |
+| `path_style` | `false` | Most self-hosted servers need `true` |
+| `ca_bundle` | none | Certificate file for a private certificate authority |
+| `storage_class` | none | E.g. `STANDARD_IA`. Classes that must be thawed first, such as `GLACIER`, cannot be fetched or tested directly |
+| `sse`, `sse_kms_key_id` | none | Encryption by the storage service: `AES256` or `aws:kms` |
+| `checksums` | `true` | Send a SHA-256 with each part, so the service checks what it receives. Turn off if it refuses them |
+| `encryption` | none | See the next table |
+| `prune` | `true` | `false` never deletes off-site. Use it with keys that may not delete |
+| `retention` | same as `retention` | For off-site dumps |
+| `physical_retention` | same as `physical.retention` | For off-site physical backups |
+| `restore_test_every` | none | Fetch the newest off-site copy this often and restore-test that |
+
+`remote.encryption`:
+
+| Key | Meaning |
+| --- | --- |
+| `recipients` | Public keys, any of whose secret keys can read the copies: `age1...`, `ssh-ed25519 ...` or `ssh-rsa ...` |
+| `recipients_file` | More public keys, one per line |
+| `identity_file` | The secret key. Only needed for `fetch` and `restore_test_every`. Leave it out if you can: then this machine can write copies but not read them |
+
+Make a key pair with `pgguard keygen -o secret.key`. **Keep the secret key in two safe places away
+from this machine and the bucket. Without it the copies are lost.**
+
+File names, sizes and dates stay readable in the bucket, and file names contain database names.
+
+Against someone who takes over the backup server, use keys that may only write and list, set
+`prune: false`, and let the bucket keep old versions or lock objects for a time.
+
+Encryption writes one file at a time to the storage folder before uploading, so keep room for a
+second copy of your largest file.
+
+## `alerts`
+
+Alerts go out when something fails. With `notify_on_success: true` they also go out on success.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `label` | `""` | Added to every alert, the report and the metrics, e.g. `shop-prod` |
 | `notify_on_success` | `false` | |
-| `stale_after_hours` | `26` | `check` and `status` report a problem if the newest good backup is older |
+| `stale_after_hours` | `26` | A problem is reported if the newest good dump, or its off-site copy, is older |
 | `email` | none | `smtp_host`, `smtp_port` (25), `starttls`, `ssl`, `username`, `password_env`, `sender`, `to` (list) |
-| `slack` | none | `webhook_url` or `webhook_env` |
+| `slack` | none | `webhook_env`, or `webhook_url` |
 | `webhook` | none | `url`, `headers`. Receives a JSON body with the event |
-| `ping` | none | `url` of a healthchecks.io-style check. Success is a GET, failure a POST to `url/fail` |
+| `ping` | none | `url` of a healthchecks.io-style check. Called after every backup and cycle: a GET after success, a POST to `url/fail` after failure |
 
 Test every channel with `pgguard doctor --send-test-alert`.
 
 ## `schedule`
 
-Used by `pgguard schedule`, the container's default command.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `at` | none | `schedule` starts the cycle at this time of day, e.g. `"02:15"`. Keep the quotes |
+| `timezone` | `UTC` | For `at`, e.g. `Europe/Berlin` |
+| `backup_every` | `1d` | Time between cycles when `at` is not set |
+| `report_path` | none | Write the HTML report here after every cycle and check (`status.json` goes next to it). These two files are readable for every user, so a web server can show them |
+
+## `metrics`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `backup_every` | `1d` | Time between backup cycles |
-| `report_path` | none | Write the HTML report here after every cycle (`status.json` goes next to it) |
+| `textfile` | none | Write Prometheus metrics to this file, ending in `.prom`, for node_exporter |
+| `listen` | none | `host:port` for `/metrics` and `/healthz` while `pgguard schedule` runs, e.g. `127.0.0.1:9748` |
 
-## Full example
-
-See [`demo/pgguard.demo.yml`](../demo/pgguard.demo.yml) for a working file, and the README for a
-production-style one.
+See [Monitoring](monitoring.md).

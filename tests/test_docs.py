@@ -1,0 +1,63 @@
+"""The documentation has to keep up with the code."""
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import BaseModel
+
+from pgguard.cli import main
+from pgguard.config import Config, expand_env
+
+ROOT = Path(__file__).parent.parent
+DOCS = [*ROOT.glob("*.md"), *ROOT.glob("docs/*.md"), *ROOT.glob("examples/**/*.md")]
+
+
+def keys(model: type[BaseModel]):
+    for name, field in model.model_fields.items():
+        yield name
+        for part in [field.annotation, *getattr(field.annotation, "__args__", [])]:
+            for inner in [part, *getattr(part, "__args__", [])]:
+                if isinstance(inner, type) and issubclass(inner, BaseModel):
+                    yield from keys(inner)
+
+
+def test_every_option_is_documented():
+    text = (ROOT / "docs" / "configuration.md").read_text()
+    missing = {k for k in keys(Config) if f"`{k}`" not in text} - {"name", "sql", "database"}
+    assert not missing
+
+
+def test_every_command_is_in_the_readme():
+    text = (ROOT / "README.md").read_text()
+    assert not [name for name in main.commands if f"pgguard {name}" not in text]
+
+
+@pytest.mark.parametrize("path", DOCS, ids=lambda p: str(p.relative_to(ROOT)))
+def test_links_lead_somewhere(path):
+    for target in re.findall(r"\]\((?!https?:)([^)]+)\)", path.read_text()):
+        file, _, anchor = target.partition("#")
+        linked = (path.parent / file).resolve() if file else path
+        assert linked.exists(), target
+        if anchor:
+            titles = re.findall(r"^#+ (.+)$", linked.read_text(), re.M)
+            slugs = {re.sub(r"[^\w\- ]", "", t.lower()).replace(" ", "-") for t in titles}
+            assert anchor in slugs, target
+
+
+def configs():
+    for path in ROOT.glob("demo/pgguard*.yml"):
+        yield path.name, path.read_text()
+    for path in DOCS:
+        for number, block in enumerate(re.findall(r"```yaml\n(.*?)```", path.read_text(), re.S)):
+            if "backup:" in block:
+                yield f"{path.name}-{number}", block
+    for doc in yaml.safe_load_all((ROOT / "examples/kubernetes-cronjob.yml").read_text()):
+        if doc["kind"] == "ConfigMap":
+            yield "kubernetes", doc["data"]["pgguard.yml"]
+
+
+@pytest.mark.parametrize(("name", "text"), list(configs()))
+def test_example_configs_are_valid(name, text):
+    Config.model_validate(expand_env(yaml.safe_load(text)))

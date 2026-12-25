@@ -1,0 +1,38 @@
+# Contributing
+
+Bug reports and pull requests are welcome. For a bug, please add the output of `pgguard doctor` and
+the versions of pgguard and PostgreSQL. Remove host names if you like; passwords are masked already.
+
+## Setting up
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -e '.[dev]'
+pytest -n auto
+ruff check . && ruff format --check .
+```
+
+The integration tests start their own throw-away PostgreSQL servers. They need `initdb` and the
+other server programs, and an ordinary user, because PostgreSQL refuses to run as root. Without
+them these tests are skipped. They use the newest version in `/usr/lib/postgresql`; choose another
+one with `PGGUARD_TEST_PGBIN=/usr/lib/postgresql/16/bin`.
+
+The off-site tests need an S3 server:
+
+```bash
+docker run -d -p 8333:8333 -v ./demo/s3.demo.json:/etc/s3.json chrislusf/seaweedfs:latest \
+  server -s3 -s3.config=/etc/s3.json
+export PGGUARD_TEST_S3_ENDPOINT=http://127.0.0.1:8333
+export PGGUARD_TEST_S3_KEY=demo-access-key PGGUARD_TEST_S3_SECRET=demo-secret-key
+pytest tests/test_remote.py
+```
+
+## Rules for changes
+
+- **A backup tool must fail loudly.** Anything unexpected becomes an alert and exit code 1. Never
+  report success for something that was not checked.
+- **Deleting is the dangerous part.** A change to `retention.py` needs a test for the case that
+  worried you, and the test with random histories has to pass.
+- **A new kind of backup needs a test that restores it** on a real server.
+- Keep the formats standard, so people can restore without this tool.
+- Use generated data only in tests, examples and screenshots.

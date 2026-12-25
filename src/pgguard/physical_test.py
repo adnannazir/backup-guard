@@ -260,7 +260,9 @@ def _test_copy(
     socket_dir = Path(tempfile.mkdtemp(prefix="pgg-"))
     try:
         files = unpack_cluster(run, data, tablespaces)
-        checks.append(_check("files", True, f"{files} match {human_size(_unpacked_size(run))}"))
+        checks.append(
+            _check("files", True, f"{files} files, {human_size(_unpacked_size(run))}, all match")
+        )
         run_tool([str(bin_dir / "pg_verifybackup"), str(data)], offline, timeout=limit)
         checks.append(_check("pg_verifybackup", True, "files and WAL are good"))
 

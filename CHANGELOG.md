@@ -1,14 +1,54 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.2.0
 
-First release.
+See [Upgrading from 0.1](docs/upgrade-0.2.md).
 
-- Logical backups with `pg_dump` (custom format) and `pg_dumpall --globals-only`
-- Exact row counts taken in the same snapshot as the dump
-- SHA-256 checksums and a JSON manifest per run; `verify` command
-- Restore tests into a scratch server with table, row-count and custom SQL checks
-- Retention (daily, weekly, monthly, keep-last) that never deletes the newest good backup
-- Alerts by email, Slack, webhook and healthchecks.io-style ping; stale-backup check
-- Terminal status, HTML report, `status.json`, daily summary
-- `doctor`, `schedule`, Docker image, one-command demo
+### Fixed: could lose a good backup
+
+- One failed read during `verify --all`, for example from a disk that was briefly away, marked good
+  backups as bad, and the next run deleted them.
+- A backup with a damaged or missing `manifest.json` was deleted although its dumps were fine.
+- Two servers that shared a storage folder used up each other's retention places.
+- Pruning went on after a failed restore test, after a wrong clock had dated a backup in the
+  future, and when files of the backups to keep were missing.
+- A deletion that was interrupted could leave a folder that still looked like a good backup.
+
+### Fixed: could call a bad backup good, or stay silent
+
+- A full disk or another unexpected error during `run` ended without an alert. So did a hanging
+  `pg_dump`, because every later run stopped at the lock.
+- The server being backed up was accepted as the scratch server.
+- Databases with similar names, such as `a/b` and `a_b`, were written to the same file.
+- Tables missing from a dump were not noticed. Excluded and extension tables, on the other hand,
+  made a restore test fail.
+- SQL checks for a database that was not in the backup were skipped silently.
+- An alert that could not be delivered did not change the exit code.
+- With PostgreSQL 17 client programs and an older scratch server, every restore test failed.
+
+### Fixed: security
+
+- A password inside `restore_test.target` was visible in the process list during a restore test.
+- Dumps were readable for every user of the machine.
+- Config errors could print values of secret variables. Client programs received unrelated secrets.
+- Names and error messages were not escaped in the HTML report and in Slack messages.
+
+### Added
+
+- Physical backups with `pg_basebackup`, checked against `backup_manifest` and tested by starting an
+  isolated copy of the cluster.
+- Off-site copies in S3-compatible storage, encrypted in the age format, with their own retention
+  and restore tests.
+- `restore`, `restore-cluster`, `list`, `delete`, `push`, `fetch`, `keygen` and `metrics` commands.
+- Prometheus metrics as a text file or over HTTP, and example alert rules.
+- Restore tests also compare indexes, constraints, views, sequences, functions, triggers,
+  extensions and large objects, and keep the original encoding and locale.
+- Kept backups are read again every week to find damaged files.
+- `schedule.at` for a fixed time of day; timeouts for hanging programs; `backup.require_mount`;
+  zstd and lz4 compression; an alert when a database disappears.
+- Support for PostgreSQL 18 and 19.
+
+## 0.1.0
+
+First version: `pg_dump` backups with checksums, restore tests, retention, alerts, status, HTML
+report, Docker image and demo.

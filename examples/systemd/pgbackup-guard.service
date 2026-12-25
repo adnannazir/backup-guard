@@ -13,3 +13,11 @@ ExecStart=/usr/local/bin/pgguard -q run
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
+
+# It may write to the backup folder and nowhere else. Add the folders of schedule.report_path,
+# metrics.textfile and physical.restore_test.work_dir if you use them.
+ProtectSystem=strict
+ReadWritePaths=/var/backups/pg
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes

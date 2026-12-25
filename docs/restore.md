@@ -1,0 +1,126 @@
+# Restoring
+
+Practise this once before you need it. Every command here creates something new: a database that
+does not exist yet, or a cluster in an empty folder. Nothing that exists is changed.
+
+First see what you have:
+
+```bash
+pgguard list              # on this machine
+pgguard list --remote     # off-site
+```
+
+A backup is named after its start in UTC, for example `2026-12-15T020000Z`. Commands take the
+newest good one when you leave the name out.
+
+## One database, or a few rows
+
+```bash
+export PGPW=...
+pgguard restore 2026-12-15T020000Z -d shop \
+  --to "host=db.example.internal user=postgres" --password-env PGPW --as shop_restored --jobs 4
+```
+
+This checks the file, creates `shop_restored` with the original encoding and locale, restores, and
+compares tables, row counts, indexes and constraints with what the source had.
+
+- **You only need some rows:** copy them from `shop_restored` into the live database, then drop it.
+- **You want to replace the live database:** stop the application, then swap the names:
+
+  ```sql
+  ALTER DATABASE shop RENAME TO shop_broken;
+  ALTER DATABASE shop_restored RENAME TO shop;
+  ```
+
+- **Errors about missing roles:** on a new server, create the roles first with
+  `psql -f globals.sql`, or add `--no-owner` to give everything to the connecting user.
+
+## The whole server from a physical backup
+
+Fastest when everything is lost. You need the same major version of PostgreSQL and the same kind
+of machine (CPU architecture, and an operating system with the same locales).
+
+```bash
+pgguard restore-cluster -D /var/lib/postgresql/17/restored
+```
+
+Every file is compared with PostgreSQL's `backup_manifest`, then `pg_verifybackup` reads the WAL.
+If the cluster has extra tablespaces, the command names them and asks for a new folder for each:
+`--tablespace 16385=/mnt/fast/restored`.
+
+Before you start it:
+
+1. If the original server may still be running, set `archive_mode = off`, and check
+   `archive_command` and logical replication subscriptions. Two servers with the same settings can
+   spoil each other's WAL archive or take each other's replication slots.
+2. On Debian and Ubuntu, `postgresql.conf` and `pg_hba.conf` live in `/etc/postgresql`, not in the
+   data directory, so they are not in the backup. Keep a copy of them elsewhere.
+3. The files belong to the user who ran the command. PostgreSQL has to run as that user, or change
+   the owner with `chown -R`.
+
+Then `pg_ctl -D /var/lib/postgresql/17/restored start`. The server comes up as it was when the
+backup ended.
+
+## The whole server from dumps
+
+Works across major versions and machines, and is how you move to a newer PostgreSQL.
+
+```bash
+initdb ...                                   # or your distribution's way
+psql -d postgres -f globals.sql              # roles and tablespaces
+pgguard restore -d shop --to "host=/var/run/postgresql user=postgres" --jobs 4
+```
+
+Repeat the last line for each database. `globals.sql` has no role passwords unless you set
+`backup.include_role_passwords`; set them again with `ALTER ROLE ... PASSWORD`.
+
+## The backup server is gone too
+
+You need three things: access to the bucket, the secret key, and this tool on any machine.
+
+```bash
+pip install "pgbackup-guard[all] @ git+https://github.com/adnannazir/pgbackup-guard"
+```
+
+```yaml
+# recovery.yml
+backup: {storage: /tmp/unused}
+remote:
+  bucket: my-backups
+  prefix: shop-prod
+  region: eu-central-1
+  access_key_env: S3_KEY
+  secret_key_env: S3_SECRET
+source: {host: db.example.internal}   # as it was, so its backups are recognised
+```
+
+```bash
+pgguard -c recovery.yml list --remote
+pgguard -c recovery.yml fetch -o /srv/recovery --identity secret.key
+pgguard restore --from /srv/recovery/2026-12-15T020000Z -d shop --to "host=newdb user=postgres"
+```
+
+If `list --remote` is empty because the server's address in `source` differs from the original,
+`fetch RUN` with a name you see in the bucket works for every server.
+
+**Test this now**, with the secret key taken from where you really keep it.
+
+## Without pgbackup-guard
+
+The files are in standard formats.
+
+```bash
+age --decrypt -i secret.key -o shop.dump shop.dump.age      # off-site copies only
+createdb shop_restored
+pg_restore -d shop_restored --jobs 4 shop.dump
+```
+
+```bash
+mkdir -m 700 data && tar -xzf base.tar.gz -C data && tar -xzf pg_wal.tar.gz -C data/pg_wal
+cp backup_manifest data/ && pg_verifybackup data
+pg_ctl -D data start
+```
+
+If there are more archives such as `16385.tar.gz`, they are tablespaces. Unpack each into a new
+folder and write that folder into `data/tablespace_map` **before** the first start. The file names
+the original folders, and PostgreSQL would use those.

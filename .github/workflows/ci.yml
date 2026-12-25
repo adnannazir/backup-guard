@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -17,48 +21,76 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e '.[dev]'
-      - run: ruff check src tests
-      - run: ruff format --check src tests
+      - run: ruff check .
+      - run: ruff format --check .
 
-  test:
+  unit:
+    # Everything that needs no server, on the oldest and the newest Python.
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e '.[dev]'
+      - run: sudo apt-get install -y postgresql-client
+      - run: pytest -n auto -m "not integration"
+
+  integration:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["14", "15", "16", "17"]
-    services:
-      postgres:
-        image: postgres:${{ matrix.postgres }}
-        env:
-          POSTGRES_PASSWORD: ci
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+        postgres: ["14", "15", "16", "17", "18", "19"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install PostgreSQL ${{ matrix.postgres }} client tools
+      - name: Install PostgreSQL ${{ matrix.postgres }} and age
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-common
+          sudo apt-get install -y postgresql-common age
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-client-${{ matrix.postgres }}
+          sudo sed -i 's/^#\?create_main_cluster.*/create_main_cluster = false/' \
+            /etc/postgresql-common/createcluster.conf
+          sudo apt-get install -y postgresql-${{ matrix.postgres }}
           echo "/usr/lib/postgresql/${{ matrix.postgres }}/bin" >> "$GITHUB_PATH"
+      - name: Start an S3 server
+        run: |
+          docker run -d --name s3 -p 8333:8333 -v "$PWD/demo/s3.demo.json:/etc/s3.json:ro" \
+            chrislusf/seaweedfs:latest server -s3 -s3.config=/etc/s3.json
+          for _ in $(seq 60); do curl -sf http://127.0.0.1:8333/status && break; sleep 1; done
       - run: pip install -e '.[dev]'
-      - name: Unit and integration tests
+      - name: All tests
         env:
-          PGGUARD_TEST_DSN: host=127.0.0.1 port=5432 user=postgres password=ci
-        run: pytest -q
+          PGGUARD_TEST_PGBIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+          PGGUARD_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+          PGGUARD_TEST_S3_KEY: demo-access-key
+          PGGUARD_TEST_S3_SECRET: demo-secret-key
+        run: pytest -n auto -rs
 
-  docker:
+  demo:
+    # The image and the demo, as a visitor would start them.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t pgbackup-guard:ci .
-      - run: docker run --rm pgbackup-guard:ci --help
+      - name: Start the demo with off-site copies
+        working-directory: demo
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build -d
+          for _ in $(seq 60); do curl -sf http://127.0.0.1:9748/healthz && exit 0; sleep 3; done
+          docker compose logs pgguard
+          exit 1
+      - name: A broken backup must be noticed
+        working-directory: demo
+        run: |
+          ./break-backup.sh
+          curl -sf http://127.0.0.1:8025/api/v1/messages | grep "backup verification failed"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9748/healthz)" = 503
 
   secrets:
     runs-on: ubuntu-latest

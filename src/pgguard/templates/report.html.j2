@@ -62,15 +62,16 @@
 
   {% for kind, _ in kinds if kind.last_restore_test %}
   {% set test = kind.last_restore_test %}
+  {% set timed = test.databases|selectattr('restore_s', 'defined')|list %}
   <h2>Last restore test{% if kinds|length > 1 %} of a {{ kind.kind }} backup{% endif %}</h2>
   <div class="muted">Backup <code>{{ test.run_id }}</code> on {{ test.target }}</div>
   <div class="scroll"><table>
-    <tr><th>Database</th><th>Result</th><th>Restore time</th><th>Checks</th></tr>
+    <tr><th>Database</th><th>Result</th>{% if timed %}<th>Restore time</th>{% endif %}<th>Checks</th></tr>
     {% for db in test.databases %}
     <tr>
       <td>{{ db.database }}</td>
       <td><span class="pill {{ 'ok' if db.ok else 'bad' }}">{{ 'passed' if db.ok else 'failed' }}</span></td>
-      <td class="nowrap">{{ human_duration(db.restore_s) if db.restore_s is defined else '' }}</td>
+      {% if timed %}<td class="nowrap">{{ human_duration(db.restore_s) if db.restore_s is defined else '' }}</td>{% endif %}
       <td>{% for c in db.checks %}<div>{{ '✓' if c.ok else '✗' }} {{ c.name }}{% if c.detail %} <span class="muted">· {{ c.detail }}</span>{% endif %}</div>{% endfor %}</td>
     </tr>
     {% endfor %}
