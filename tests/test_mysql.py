@@ -608,8 +608,12 @@ def test_a_hanging_dump_is_stopped(tmp_path, source, scratch, shop, monkeypatch)
     assert not Path(f"/proc/{(tmp_path / 'pid').read_text().strip()}").exists()
 
 
-def change_schema_during(source, db, monkeypatch, *statements):
-    """Run statements in another connection once the dump has started. Returns their thread."""
+def change_schema_during(source, db, monkeypatch, *statements, wait=60.0):
+    """Run statements in another connection just before the dump. Returns their thread.
+
+    The wait is long because another test may hold the lock of block_ddl, which stops every
+    schema change on the server.
+    """
     from backup_guard.mysql import MySQL
 
     threads = []
@@ -619,7 +623,7 @@ def change_schema_during(source, db, monkeypatch, *statements):
         thread = threading.Thread(target=lambda: source.run(*statements, database=db))
         thread.start()
         threads.append(thread)
-        thread.join(1.5)
+        thread.join(wait)
         return real(self, *args)
 
     monkeypatch.setattr(MySQL, "_write_dump", slow)
@@ -643,7 +647,7 @@ def test_schema_changes_can_be_made_to_wait(tmp_path, source, scratch, shop, mon
     ):
         pytest.skip("another test holds the backup lock")
     threads = change_schema_during(
-        source, shop, monkeypatch, "alter table customers add column extra int"
+        source, shop, monkeypatch, "alter table customers add column extra int", wait=1.5
     )
     cfg = make_config(tmp_path, source, scratch, shop, backup={"block_ddl": True})
     run = good_backup(cfg)
