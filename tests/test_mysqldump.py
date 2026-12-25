@@ -127,6 +127,16 @@ CREATE DEFINER=`app`@`10.0.%` PROCEDURE `p`()
     assert "/*!50017 */" in dropped and "CREATE  PROCEDURE `p`()" in dropped
 
 
+def test_events_of_a_copy_are_switched_off():
+    dump = (
+        "/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`%`*/ /*!50106 EVENT `e` ON SCHEDULE EVERY 1 DAY"
+        " ON COMPLETION NOT PRESERVE ENABLE DO select ' ENABLE DO ' */ ;;\n"
+    )
+    assert rewrite(dump) == dump
+    off = rewrite(dump, disable_events=True)
+    assert off == dump.replace("PRESERVE ENABLE", "PRESERVE DISABLE")
+
+
 def test_views_are_found_by_the_line_an_error_names():
     rewriter = Rewriter("shop", "copy")
     list(
@@ -236,6 +246,7 @@ def test_reading_the_errors_of_the_client():
         ("ERROR 1062 (23000) at line 3: Duplicate entry '1'\n", "line 3: Duplicate"),
         ("ERROR 1418 (HY000) at line 3: This function has none of\n", "--skip-log-bin"),
         ("ERROR: Unknown command\n", "Unknown command"),
+        (cross + "ERROR 2013 (HY000): Lost connection\n", "Lost connection"),
     ):
         with pytest.raises(ToolError, match=wanted):
             engine._judge(text, "copy", views, scratch=True)

@@ -24,6 +24,8 @@ _HAS_DEFINER = (
     b"/*!50106 CREATE*/ ",
     b"CREATE DEFINER=",
 )
+_EVENT = b"/*!50106 CREATE*/ "
+_ENABLED = re.compile(rb" ENABLE DO ")
 _VIEW = re.compile(rb"/\*!50001 VIEW " + _NAME)
 
 
@@ -79,6 +81,8 @@ class Rewriter:
     old_name: str
     new_name: str
     drop_definers: bool = False
+    disable_events: bool = False
+    disabled: int = 0
     # Where the final definition of each view is, to understand the client's error messages.
     views_at: dict[int, str] = field(default_factory=dict)
 
@@ -98,6 +102,10 @@ class Rewriter:
                 )
                 # MariaDB writes the name of the database in front of every column.
                 line = line.replace(old, new)
-            elif self.drop_definers and line.startswith(_HAS_DEFINER):
-                line = _DEFINER.sub(b"", line, count=1)
+            elif line.startswith(_HAS_DEFINER):
+                if self.drop_definers:
+                    line = _DEFINER.sub(b"", line, count=1)
+                if self.disable_events and line.startswith(_EVENT):
+                    line, changed = _ENABLED.subn(b" DISABLE DO ", line, count=1)
+                    self.disabled += changed
             yield line

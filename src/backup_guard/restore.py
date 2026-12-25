@@ -66,12 +66,14 @@ def restore_logical(
 
     try:
         path = run.path / entry["name"]
-        engine.load(server, new_name, path, entry, jobs=jobs, keep_owners=keep_owners)
+        loaded = engine.load(server, new_name, path, entry, jobs=jobs, keep_owners=keep_owners)
     except ToolError as exc:
         raise RestoreError(
             f"{exc}\n{new_name} was left as it is, so you can look at it. {engine.restore_hint}"
         ) from exc
 
+    if loaded.note:
+        lines.append(loaded.note)
     tables = engine.tables(server, new_name)
     engine.analyze(server, new_name)
     if missing := missing_tables(entry, tables):

@@ -281,6 +281,7 @@ def program(
             stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
             stdout=subprocess.DEVNULL if feed else subprocess.PIPE,
             stderr=errors,
+            bufsize=1024 * 1024,
             pass_fds=[options],
         )
 

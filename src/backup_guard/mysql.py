@@ -58,6 +58,13 @@ _OBJECTS = {
     "sequences": "select count(*) from information_schema.tables"
     " where table_type = 'SEQUENCE' and table_schema = %s",
 }
+# The dump programs write these with 6 significant digits, although 4 bytes can hold up to 9.
+_FLOATS = (
+    "select table_name, column_name from information_schema.columns c"
+    " join information_schema.tables t using (table_schema, table_name)"
+    " where c.data_type = 'float' and t.table_type = 'BASE TABLE' and c.table_schema = %s"
+    " order by 1, 2"
+)
 _SKIPPED_BY = {
     "--skip-triggers": "triggers",
     "--skip-events": "events",
@@ -351,6 +358,7 @@ class MySQL(Engine):
             ) from exc
 
     def _dump_command(self, database: str, cfg: Config) -> list[str]:
+        path = find_program("dump", self.mariadb)
         options = [
             "--single-transaction",
             "--quick",
@@ -368,15 +376,10 @@ class MySQL(Engine):
             options.append("--max-statement-time=0")
         else:
             options += ["--set-gtid-purged=OFF", "--column-statistics=0"]
-            limits = _lock_timeout(cfg) + no_limit(self.mariadb).replace("set session", ",")
-            options.append(f"--init-command={limits}")
-        return [
-            find_program("dump", self.mariadb),
-            *options,
-            *self._dump_args(database, cfg),
-            "--",
-            database,
-        ]
+            if program_version(path, self.mariadb) >= (8, 4):  # older ones have no such option
+                limits = _lock_timeout(cfg) + no_limit(self.mariadb).replace("set session", ",")
+                options.append(f"--init-command={limits}")
+        return [path, *options, *self._dump_args(database, cfg), "--", database]
 
     @staticmethod
     def _dump_args(database: str, cfg: Config) -> list[str]:
@@ -402,6 +405,8 @@ class MySQL(Engine):
                     f"{server.user} has no right to {', '.join(missing)}: parts of the database "
                     "would be missing from the backup"
                 )
+            if not self.mariadb:  # estimates may be a day old otherwise
+                query(conn, "set session information_schema_stats_expiry = 0")
             tables = list_tables(conn, database)
             before = object_counts(conn, database)
             counted = self._count_source(conn, tables, cfg)
@@ -502,6 +507,9 @@ class MySQL(Engine):
             info["excluded_tables"] = left_out
         for name in ignored:
             rows.pop(name, None)
+        for name in rows.keys() - counted.keys():
+            if rows[name] == 0 and query(conn, f"select 1 from {quote(name)} limit 1"):  # noqa: S608
+                raise ToolError(f"the dump has no rows of {name}, but the server does")
         for name, expected in counted.items():
             if name not in rows or rows[name] == expected:
                 continue
@@ -567,7 +575,13 @@ class MySQL(Engine):
     ) -> Loaded:
         client = find_program("client", self.mariadb)
         program_version(client, self.mariadb)
-        rewriter = Rewriter(entry["database"], name, drop_definers=not keep_owners)
+        rewriter = Rewriter(
+            entry["database"],
+            name,
+            drop_definers=not keep_owners,
+            # The events of a copy must not start to work next to those of the original.
+            disable_events=scratch or name != entry["database"],
+        )
         args = [
             client,
             "--default-character-set=utf8mb4",
@@ -584,7 +598,13 @@ class MySQL(Engine):
             proc.stdin.close()
             proc.wait()
             said = error_text(errors)
-        return self._judge(said, name, rewriter.views_at, scratch)
+        loaded = self._judge(said, name, rewriter.views_at, scratch)
+        if rewriter.disabled and not scratch:
+            loaded.note = (
+                f"switched off in this copy: {rewriter.disabled} event(s). "
+                "ALTER EVENT ... ENABLE starts them"
+            )
+        return loaded
 
     def _can_skip_binlog(self, server: Endpoint) -> bool:
         """Test copies don't belong in the binary log of the scratch server."""
@@ -602,9 +622,12 @@ class MySQL(Engine):
         fault of the backup, so a restore test only mentions it. Everything else is an error.
         """
         errors, without = [], []
-        for number, line_number, message in re.findall(
-            r"^ERROR (\d+) \(\w+\) at line (\d+):? (.*)$", said, re.M
-        ):
+        for line in re.findall(r"^ERROR\b.*$", said, re.M):
+            match = re.match(r"ERROR (\d+) \(\w+\) at line (\d+):? (.*)", line)
+            if not match:  # for example a lost connection
+                errors.append(line)
+                continue
+            number, line_number, message = match.groups()
             view = views_at.get(int(line_number))
             if scratch and view and _needs_other_database(int(number), message, name, without):
                 without.append(view)
@@ -612,8 +635,6 @@ class MySQL(Engine):
                 errors.append(f"line {line_number}: {_FUNCTION_REFUSED}")
             else:
                 errors.append(f"line {line_number}: {message}")
-        if "ERROR" in said and not errors and not without:
-            errors = [said[:600]]
         if errors:
             more = f" (and {len(errors) - 5} more errors)" if len(errors) > 5 else ""
             raise ToolError("; ".join(errors[:5]) + more, said)
@@ -687,7 +708,16 @@ class MySQL(Engine):
                     found.append((False, f"{cfg.source.user} needs for {db}: {', '.join(missing)}"))
             if not any(lacking.values()):
                 found.append((True, f"the backup user may read all of {len(names)} database(s)"))
+            if not self.mariadb and query(conn, "select @@global.max_execution_time")[0][0]:
+                if program_version(find_program("dump", False), False) < (8, 4):
+                    text = "max_execution_time of the server also stops mysqldump before 8.4"
+                    found.append((False, f"{text}; use a newer one, or long dumps will fail"))
             for db in names:
+                if floats := query(conn, _FLOATS, db):
+                    what = (
+                        f"{len(floats)} FLOAT column(s) of {db}, for example {'.'.join(floats[0])}"
+                    )
+                    found.append((True, f"{what}: {self.title}'s dump keeps 6 digits of them"))
                 odd = [n for n, engine, _ in list_tables(conn, db) if engine not in _TRANSACTIONAL]
                 if odd:
                     what = f"{len(odd)} table(s) of {db} are not InnoDB, for example {odd[0]}"

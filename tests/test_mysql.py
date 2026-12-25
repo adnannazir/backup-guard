@@ -20,12 +20,14 @@ from backup_guard import secrets
 from backup_guard.backup import run_backup
 from backup_guard.config import Config
 from backup_guard.manifest import sha256_file
-from backup_guard.mysqltools import quote
+from backup_guard.mysqltools import find_program, program_version, quote
 from backup_guard.restore_test import RestoreTestError, run_restore_test
 from backup_guard.verify import verify_run
 
 from . import mysql_servers
 from .test_integration import checks_of, dump_of, invoke, write_config
+from .test_remote import config as bucket_config
+from .test_remote import keys, needs_s3, remote  # noqa: F401
 
 pytestmark = pytest.mark.mysql
 
@@ -219,6 +221,17 @@ def test_every_value_survives(tmp_path, source, scratch, shop, names):
     assert source.run("select count(*) from names", database=shop)[0][0] == 900
 
 
+def test_events_do_not_run_in_copies(tmp_path, source, scratch, shop, names):
+    path = write_config(tmp_path, make_config(tmp_path, source, scratch, shop))
+    invoke(path, "backup")
+    copy = names("copy")
+    output = invoke(path, "restore", "-d", shop, "--to", source.dsn, "--as", copy)
+    assert "switched off in this copy: 1 event(s)" in output
+    look = "select status from information_schema.events where event_schema = "
+    assert source.run(f"{look}'{copy}'") == [("DISABLED",)]
+    assert source.run(f"{look}'{shop}'") == [("ENABLED",)]
+
+
 @pytest.mark.parametrize("level", [0, 1, 9])
 def test_compression_levels(tmp_path, source, scratch, shop, level):
     cfg = make_config(tmp_path, source, scratch, shop, backup={"compress": level})
@@ -276,7 +289,7 @@ def test_writing_goes_on_during_the_backup(tmp_path, source, scratch, names):
     )
     source.run(
         "insert into a (pad) with recursive g (n) as (select 1 union all select n + 1 from g where"
-        " n < 900) select 'x' from g join (select 1 from information_schema.columns limit 100) c",
+        " n < 300) select 'x' from g a join g b",
         "insert into b select id from a",
         database=db,
     )
@@ -539,6 +552,10 @@ def test_application_timeouts_do_not_cut_a_backup_short(tmp_path, source, scratc
     finally:
         with source.connect() as conn, conn.cursor() as cursor:
             cursor.execute(f"set global {variable} = {before}")
+    if not source.mariadb and program_version(find_program("dump", False), False) < (8, 4):
+        # mysqldump 8.0 cannot lift the limit, but it must say so.
+        assert not run.ok and "maximum statement execution time" in run.data["errors"][0]
+        return
     assert run.ok, run.data["errors"]
     assert dump_of(run, shop)["table_rows"]["many"] == 200000
 
@@ -689,13 +706,34 @@ def test_cli_full_cycle(tmp_path, source, scratch, shop):
     assert "verified 1 backup(s): ok" in invoke(path, "verify", "--all")
 
 
+@needs_s3
+def test_encrypted_offsite_copy(tmp_path, source, scratch, shop, names, remote, keys):  # noqa: F811
+    public, secret = keys
+    encryption = {"recipients": [public], "identity_file": str(secret)}
+    settings = {**remote, "encryption": encryption, "restore_test_every": "1d"}
+    bucket_config(tmp_path / "unused", settings)  # makes the bucket
+    cfg = make_config(tmp_path, source, scratch, shop, remote=settings)
+    path = write_config(tmp_path, cfg)
+    output = invoke(path, "run")
+    assert (
+        "copied off-site" in output and "off-site copy" in output and "fetched, restored" in output
+    )
+    invoke(path, "fetch", "-o", str(tmp_path / "back"), "--identity", str(secret))
+    folder = next((tmp_path / "back").glob("2*"))
+    copy = names("fromafar")
+    invoke(path, "restore", "--from", str(folder), "-d", shop, "--to", source.dsn, "--as", copy)
+    assert source.contents(copy) == source.contents(shop)
+
+
 def test_doctor(tmp_path, source, scratch, shop):
     source.run("drop table myisam_one", database=shop)
     path = write_config(tmp_path, make_config(tmp_path, source, scratch, shop))
     output = invoke(path, "doctor", code=1)
     assert output.count("✗") == 1 and "✗ alert channels: none configured" in output, output
-    source.run("create table odd (id int) engine = myisam", database=shop)
-    assert "are not InnoDB, for example odd" in invoke(path, "doctor", code=1)
+    source.run("create table odd (id int, size float) engine = myisam", database=shop)
+    output = invoke(path, "doctor", code=1)
+    assert "are not InnoDB, for example odd" in output
+    assert "✓ 1 FLOAT column(s)" in output and "odd.size" in output
     path = write_config(tmp_path, make_config(tmp_path, source, source, shop))
     assert "is the server being backed up" in invoke(path, "doctor", code=1)
 
