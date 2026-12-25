@@ -1,4 +1,4 @@
-"""Command line: pgguard <command>.
+"""Command line: backup-guard <command>.
 
 Exit codes: 0 all good, 1 something failed, 2 bad config or usage, 3 another run holds the lock.
 """
@@ -58,7 +58,7 @@ from .secrets import MaskFilter, mask
 from .status import check_health
 from .verify import verify_run
 
-log = logging.getLogger("pgguard")
+log = logging.getLogger("backup_guard")
 
 EXIT_OK, EXIT_FAILED, EXIT_CONFIG, EXIT_LOCKED = 0, 1, 2, 3
 
@@ -95,16 +95,16 @@ pass_ctx = click.make_pass_decorator(Ctx)
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
-@click.version_option(__version__, prog_name="pgbackup-guard")
+@click.version_option(__version__, prog_name="backup-guard")
 @click.option(
     "-c",
     "--config",
     "config_path",
     type=click.Path(path_type=Path),
-    default="pgguard.yml",
-    envvar="PGGUARD_CONFIG",
+    default="backup-guard.yml",
+    envvar="BACKUP_GUARD_CONFIG",
     show_default=True,
-    help="Config file (or set PGGUARD_CONFIG).",
+    help="Config file (or set BACKUP_GUARD_CONFIG).",
 )
 @click.option("-v", "--verbose", is_flag=True, help="Debug logging.")
 @click.option("-q", "--quiet", is_flag=True, help="Warnings and errors only.")
@@ -342,7 +342,7 @@ def _choose_run(ctx: Ctx, run_id: str | None, folder: Path | None, kind: str) ->
     cfg = ctx.cfg
     found = find_run(_runs(cfg), run_id, kind)
     if found is None:
-        hint = "; `pgguard fetch` gets an off-site copy" if cfg.remote else ""
+        hint = "; `backup-guard fetch` gets an off-site copy" if cfg.remote else ""
         _fail((f"no backup {run_id}" if run_id else f"no good {kind} backup") + hint)
     return found
 
@@ -351,7 +351,7 @@ from_option = click.option(
     "--from",
     "folder",
     type=click.Path(path_type=Path, exists=True, file_okay=False),
-    help="Folder of a run, for example one that `pgguard fetch` made. Needs no config file.",
+    help="Folder of a run, for example one that `backup-guard fetch` made. Needs no config file.",
 )
 force_option = click.option("--force", is_flag=True, help="Use a backup that is known to be bad.")
 
@@ -766,7 +766,7 @@ def doctor(ctx: Ctx, send_test_alert: bool) -> None:
         results.append((False, "the SMTP password would be sent unencrypted; set starttls or ssl"))
     if send_test_alert and names:
         errors = notify(
-            cfg.alerts, Event("test", True, "test alert from pgguard doctor"), force=True
+            cfg.alerts, Event("test", True, "test alert from backup-guard doctor"), force=True
         )
         results.append(
             (not errors, "test alert sent" if not errors else f"test alert failed: {errors}")
@@ -781,7 +781,7 @@ def doctor(ctx: Ctx, send_test_alert: bool) -> None:
 
 
 def next_start(cfg: Config, last: datetime | None, now: datetime) -> datetime:
-    """When the next cycle is due. A time that was missed while pgguard was down is due now."""
+    """When the next cycle is due. A time that was missed while backup-guard was down is due now."""
     if not cfg.schedule.at:
         return last + parse_duration(cfg.schedule.backup_every) if last else now
     zone = ZoneInfo(cfg.schedule.timezone)

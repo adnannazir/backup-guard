@@ -128,7 +128,7 @@ def _card(health: Health, kind: KindHealth) -> list[dict[str, Any]]:
 
 
 def render_html(health: Health, label: str = "") -> str:
-    env = Environment(loader=PackageLoader("pgguard", "templates"), autoescape=True)
+    env = Environment(loader=PackageLoader("backup_guard", "templates"), autoescape=True)
     return env.get_template("report.html.j2").render(
         health=health,
         rows=run_rows(health),

@@ -8,25 +8,25 @@ A machine that is switched off sends no alerts. Use at least one of these:
   complains when the ping stops coming.
 - Prometheus with the rules below, which also notice when the metrics disappear.
 
-`pgguard check`, run hourly by cron, covers the simpler case that the backup job fails or never
+`backup-guard check`, run hourly by cron, covers the simpler case that the backup job fails or never
 starts on a machine that is otherwise fine.
 
 ## Prometheus
 
 Choose one:
 
-- **`metrics.textfile`** when you run `pgguard run` from cron. Write to the folder that
+- **`metrics.textfile`** when you run `backup-guard run` from cron. Write to the folder that
   node_exporter reads (`--collector.textfile.directory`). The file is refreshed by `run` and
   `check`.
-- **`metrics.listen`** with `pgguard schedule`. It answers `/metrics`, and `/healthz` with 200 or
+- **`metrics.listen`** with `backup-guard schedule`. It answers `/metrics`, and `/healthz` with 200 or
   503. There is no password on it and it names your databases, so keep it on a private address.
 
 Every metric has a `server` label (`alerts.label`, or host and port). Where it applies, `type` is
 `logical` or `physical`.
 
-| Metric (`pgguard_...`) | Meaning |
+| Metric (`backup_guard_...`) | Meaning |
 | --- | --- |
-| `healthy`, `problems` | 1 if `pgguard status` finds nothing wrong; number of problems |
+| `healthy`, `problems` | 1 if `backup-guard status` finds nothing wrong; number of problems |
 | `checked_timestamp_seconds` | When these numbers were made |
 | `last_good_timestamp_seconds`, `last_good_bytes`, `last_good_duration_seconds` | The newest good backup |
 | `last_run_success`, `last_run_timestamp_seconds` | The newest run, good or not |
@@ -41,6 +41,6 @@ Ready-made alert rules are in [examples/prometheus/alerts.yml](../examples/prome
 
 ## Reading the status
 
-`pgguard status` prints each problem in a sentence, exits 1 when there is one, and has `--json`
-for scripts. The HTML page shows the same and says when it was made: if that is long ago, pgguard
+`backup-guard status` prints each problem in a sentence, exits 1 when there is one, and has `--json`
+for scripts. The HTML page shows the same and says when it was made: if that is long ago, backup-guard
 itself has stopped.

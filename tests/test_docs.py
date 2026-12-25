@@ -7,8 +7,8 @@ import pytest
 import yaml
 from pydantic import BaseModel
 
-from pgguard.cli import main
-from pgguard.config import Config, expand_env
+from backup_guard.cli import main
+from backup_guard.config import Config, expand_env
 
 ROOT = Path(__file__).parent.parent
 DOCS = [*ROOT.glob("*.md"), *ROOT.glob("docs/*.md"), *ROOT.glob("examples/**/*.md")]
@@ -31,7 +31,7 @@ def test_every_option_is_documented():
 
 def test_every_command_is_in_the_readme():
     text = (ROOT / "README.md").read_text()
-    assert not [name for name in main.commands if f"pgguard {name}" not in text]
+    assert not [name for name in main.commands if f"backup-guard {name}" not in text]
 
 
 @pytest.mark.parametrize("path", DOCS, ids=lambda p: str(p.relative_to(ROOT)))
@@ -47,7 +47,7 @@ def test_links_lead_somewhere(path):
 
 
 def configs():
-    for path in ROOT.glob("demo/pgguard*.yml"):
+    for path in ROOT.glob("demo/backup-guard*.yml"):
         yield path.name, path.read_text()
     for path in DOCS:
         for number, block in enumerate(re.findall(r"```yaml\n(.*?)```", path.read_text(), re.S)):
@@ -55,7 +55,7 @@ def configs():
                 yield f"{path.name}-{number}", block
     for doc in yaml.safe_load_all((ROOT / "examples/kubernetes-cronjob.yml").read_text()):
         if doc["kind"] == "ConfigMap":
-            yield "kubernetes", doc["data"]["pgguard.yml"]
+            yield "kubernetes", doc["data"]["backup-guard.yml"]
 
 
 @pytest.mark.parametrize(("name", "text"), list(configs()))

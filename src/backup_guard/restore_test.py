@@ -56,7 +56,7 @@ def scratch_name(database: str, run_id: str) -> str:
     # Names that look the same after clean-up still get databases of their own.
     unique = hashlib.sha256(database.encode()).hexdigest()[:5]
     stamp = re.sub(r"[^0-9]", "", run_id)[:14]
-    return f"pgguard_rt_{base}_{unique}_{stamp}"
+    return f"backup_guard_rt_{base}_{unique}_{stamp}"
 
 
 def _check(name: str, ok: bool, detail: str = "") -> dict[str, Any]:

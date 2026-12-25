@@ -2,7 +2,7 @@
 
 The tests start two real servers, one to back up and one as the scratch server. They need the
 server programs (initdb, postgres) and an ordinary user, because PostgreSQL refuses root.
-Set PGGUARD_TEST_PGBIN to choose a version; otherwise the newest one found is used.
+Set BACKUP_GUARD_TEST_PGBIN to choose a version; otherwise the newest one found is used.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ PASSWORD = "test-only-password"
 
 
 def find_bin() -> Path | None:
-    if os.environ.get("PGGUARD_TEST_PGBIN"):
-        return Path(os.environ["PGGUARD_TEST_PGBIN"])
+    if os.environ.get("BACKUP_GUARD_TEST_PGBIN"):
+        return Path(os.environ["BACKUP_GUARD_TEST_PGBIN"])
     found = sorted(
         Path("/usr/lib/postgresql").glob("*/bin/initdb"), key=lambda p: float(p.parts[-3])
     )

@@ -1,15 +1,15 @@
 [Unit]
-Description=pgbackup-guard backup cycle
+Description=backup-guard backup cycle
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
 User=postgres
-Environment=PGGUARD_CONFIG=/etc/pgguard/pgguard.yml
+Environment=BACKUP_GUARD_CONFIG=/etc/backup-guard/backup-guard.yml
 # SOURCE_PASSWORD=..., SMTP_PASSWORD=... ; chmod 600
-EnvironmentFile=/etc/pgguard/env
-ExecStart=/usr/local/bin/pgguard -q run
+EnvironmentFile=/etc/backup-guard/env
+ExecStart=/usr/local/bin/backup-guard -q run
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

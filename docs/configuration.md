@@ -1,8 +1,8 @@
 # Configuration
 
-pgbackup-guard reads one YAML file. The default path is `pgguard.yml` in the current folder;
-change it with `-c PATH` or the `PGGUARD_CONFIG` environment variable. Unknown keys are an error,
-so a typo is caught by `pgguard doctor` instead of being ignored.
+backup-guard reads one YAML file. The default path is `backup-guard.yml` in the current folder;
+change it with `-c PATH` or the `BACKUP_GUARD_CONFIG` environment variable. Unknown keys are an error,
+so a typo is caught by `backup-guard doctor` instead of being ignored.
 
 **Secrets never go in this file.** Every password is read from an environment variable that you
 name (`password_env`), or by libpq from `PGPASSWORD` or `~/.pgpass`. Any string value may also use
@@ -10,8 +10,8 @@ name (`password_env`), or by libpq from `PGPASSWORD` or `~/.pgpass`. Any string 
 
 Durations use `s`, `m`, `h`, `d`, `w` and can be combined: `30m`, `1h30m`, `1d`, `1w`.
 
-Working examples: [the demo](../demo/pgguard.demo.yml) and
-[the demo with off-site copies](../demo/pgguard.demo-offsite.yml).
+Working examples: [the demo](../demo/backup-guard.demo.yml) and
+[the demo with off-site copies](../demo/backup-guard.demo-offsite.yml).
 
 ## `source`: the server to back up
 
@@ -28,7 +28,7 @@ Working examples: [the demo](../demo/pgguard.demo.yml) and
 
 `host` and `port` also tell the backups of different servers apart when they share a folder or a
 bucket. If you change them, the older backups are kept as those of another server and no longer
-pruned. Delete them with `pgguard delete` when you are ready.
+pruned. Delete them with `backup-guard delete` when you are ready.
 
 A standby works as a source, for dumps and for physical backups.
 
@@ -100,7 +100,7 @@ no setting changes.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `true` | |
-| `target` | required | Connection string of a **scratch** server, version 13 or newer and not older than the source. Databases named `pgguard_rt_*` are created and dropped there |
+| `target` | required | Connection string of a **scratch** server, version 13 or newer and not older than the source. Databases named `backup_guard_rt_*` are created and dropped there |
 | `password_env` | none | Variable holding the scratch server's password |
 | `every` | `1d` | How often `run` tests the newest backup. After a failure it tests again in the next run |
 | `row_count_tolerance` | `0.25` | Allowed difference for tables that were not counted exactly |
@@ -127,12 +127,12 @@ checks:
 
 ## `remote` (optional): off-site copies in S3 storage
 
-Needs the `s3` extra, and `encryption` for encrypted copies (`pip install 'pgbackup-guard[all]'`).
+Needs the `s3` extra, and `encryption` for encrypted copies (`pip install 'backup-guard[all]'`).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `bucket` | required | Must exist already |
-| `prefix` | `pgbackup-guard` | Folder in the bucket |
+| `prefix` | `backup-guard` | Folder in the bucket |
 | `endpoint_url` | AWS | For other services, e.g. `https://s3.example.com` |
 | `region` | none | |
 | `access_key_env`, `secret_key_env`, `session_token_env` | none | Names of the variables with the keys. Without them, boto3 looks in its usual places, such as an instance role |
@@ -155,7 +155,7 @@ Needs the `s3` extra, and `encryption` for encrypted copies (`pip install 'pgbac
 | `recipients_file` | More public keys, one per line |
 | `identity_file` | The secret key. Only needed for `fetch` and `restore_test_every`. Leave it out if you can: then this machine can write copies but not read them |
 
-Make a key pair with `pgguard keygen -o secret.key`. **Keep the secret key in two safe places away
+Make a key pair with `backup-guard keygen -o secret.key`. **Keep the secret key in two safe places away
 from this machine and the bucket. Without it the copies are lost.**
 
 File names, sizes and dates stay readable in the bucket, and file names contain database names.
@@ -180,7 +180,7 @@ Alerts go out when something fails. With `notify_on_success: true` they also go 
 | `webhook` | none | `url`, `headers`. Receives a JSON body with the event |
 | `ping` | none | `url` of a healthchecks.io-style check. Called after every backup and cycle: a GET after success, a POST to `url/fail` after failure |
 
-Test every channel with `pgguard doctor --send-test-alert`.
+Test every channel with `backup-guard doctor --send-test-alert`.
 
 ## `schedule`
 
@@ -196,6 +196,6 @@ Test every channel with `pgguard doctor --send-test-alert`.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `textfile` | none | Write Prometheus metrics to this file, ending in `.prom`, for node_exporter |
-| `listen` | none | `host:port` for `/metrics` and `/healthz` while `pgguard schedule` runs, e.g. `127.0.0.1:9748` |
+| `listen` | none | `host:port` for `/metrics` and `/healthz` while `backup-guard schedule` runs, e.g. `127.0.0.1:9748` |
 
 See [Monitoring](monitoring.md).

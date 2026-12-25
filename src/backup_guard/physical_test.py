@@ -9,7 +9,7 @@
 5. Stop it and, when the cluster uses data checksums, check every page with pg_checksums.
 6. Delete the copy.
 
-The server programs of the same major version must be installed where pgguard runs.
+The server programs of the same major version must be installed where backup-guard runs.
 """
 
 from __future__ import annotations
@@ -95,7 +95,7 @@ def find_bin_dir(major: int, configured: Path | None = None) -> Path:
 def check_can_run() -> None:
     if os.geteuid() == 0:
         raise RestoreTestError(
-            "PostgreSQL does not start as root; run pgguard as an ordinary user such as postgres"
+            "PostgreSQL does not start as root; run backup-guard as a user such as postgres"
         )
 
 

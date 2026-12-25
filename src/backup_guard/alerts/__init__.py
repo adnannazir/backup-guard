@@ -35,7 +35,7 @@ class Event:
         state = "OK" if self.ok else "FAILED"
         prefix = f"[{self.label}] " if self.label else ""
         # One line, always: a line break would make the email library refuse the message.
-        return " ".join(f"{prefix}pgbackup-guard {state}: {self.title}".split())
+        return " ".join(f"{prefix}backup-guard {state}: {self.title}".split())
 
     def text(self) -> str:
         lines = [self.subject, ""]

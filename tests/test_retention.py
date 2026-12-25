@@ -1,9 +1,9 @@
 import random
 from datetime import datetime, timedelta, timezone
 
-from pgguard.config import RetentionConfig
-from pgguard.manifest import is_good, list_runs
-from pgguard.retention import apply_prune, empty_trash, plan_prune
+from backup_guard.config import RetentionConfig
+from backup_guard.manifest import is_good, list_runs
+from backup_guard.retention import apply_prune, empty_trash, plan_prune
 
 from .conftest import make_run
 
@@ -218,7 +218,7 @@ def test_an_interrupted_deletion_never_looks_like_a_backup(storage, monkeypatch)
         (path / "app.dump").unlink()
         raise OSError("killed halfway")
 
-    monkeypatch.setattr("pgguard.retention.shutil.rmtree", killed)
+    monkeypatch.setattr("backup_guard.retention.shutil.rmtree", killed)
     deleted, errors = apply_prune(plan)
     assert deleted == [] and len(errors) == 2
     monkeypatch.undo()

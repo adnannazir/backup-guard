@@ -2,10 +2,10 @@ import json
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from pgguard.alerts import Event, notify
-from pgguard.config import AlertsConfig, Config
-from pgguard.report import render_html, render_text
-from pgguard.status import check_health, restore_test_due
+from backup_guard.alerts import Event, notify
+from backup_guard.config import AlertsConfig, Config
+from backup_guard.report import render_html, render_text
+from backup_guard.status import check_health, restore_test_due
 
 from .conftest import make_run
 
@@ -79,7 +79,7 @@ def test_restore_test_due(storage):
 
 def test_success_is_quiet_unless_asked():
     cfg = AlertsConfig(webhook={"url": "http://hooks.invalid/x"})
-    with mock.patch("pgguard.alerts.send_webhook") as send:
+    with mock.patch("backup_guard.alerts.send_webhook") as send:
         notify(cfg, Event("backup", True, "fine"))
         send.assert_not_called()
         notify(cfg, Event("backup", False, "broken"))
@@ -88,7 +88,7 @@ def test_success_is_quiet_unless_asked():
 
 def test_ping_on_success_and_failure():
     cfg = AlertsConfig(ping={"url": "https://hc.invalid/abc"})
-    with mock.patch("pgguard.alerts.send_ping") as ping:
+    with mock.patch("backup_guard.alerts.send_ping") as ping:
         notify(cfg, Event("backup", True, "fine"))
         notify(cfg, Event("backup", False, "broken"))
         assert ping.call_count == 2
@@ -102,17 +102,17 @@ def test_channel_errors_are_returned_not_raised():
 
 def test_webhook_payload_is_json():
     cfg = AlertsConfig(webhook={"url": "http://hooks.invalid/x"}, label="shop-prod")
-    with mock.patch("pgguard.alerts.webhook.post_json") as post:
+    with mock.patch("backup_guard.alerts.webhook.post_json") as post:
         notify(cfg, Event("verify", False, "verification failed", ["shop.dump: checksum"]))
     payload = post.call_args.args[1]
     json.dumps(payload)
-    assert payload["subject"] == "[shop-prod] pgbackup-guard FAILED: verification failed"
+    assert payload["subject"] == "[shop-prod] backup-guard FAILED: verification failed"
     assert payload["details"] == ["shop.dump: checksum"]
 
 
 def test_slack_message_format():
     cfg = AlertsConfig(slack={"webhook_url": "https://hooks.slack.invalid/x"})
-    with mock.patch("pgguard.alerts.slack.post_json") as post:
+    with mock.patch("backup_guard.alerts.slack.post_json") as post:
         notify(cfg, Event("backup", False, "backup failed", ["shop: connection refused"]))
     text = post.call_args.args[1]["text"]
     assert text.startswith(":rotating_light:")
@@ -120,8 +120,8 @@ def test_slack_message_format():
 
 
 def test_email_message():
-    from pgguard.alerts.email import build_message
-    from pgguard.config import EmailConfig
+    from backup_guard.alerts.email import build_message
+    from backup_guard.config import EmailConfig
 
     cfg = EmailConfig(smtp_host="localhost", to=["ops@example.com", "dba@example.com"])
     msg = build_message(cfg, Event("backup", False, "backup failed", ["disk full"]))

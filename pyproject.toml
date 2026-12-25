@@ -3,7 +3,7 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pgbackup-guard"
+name = "backup-guard"
 version = "0.2.0"
 description = "PostgreSQL backups that prove they can be restored: pg_dump and pg_basebackup, restore tests, safe retention, encrypted S3 copies and alerts."
 readme = "README.md"
@@ -32,21 +32,21 @@ dependencies = [
 [project.optional-dependencies]
 s3 = ["boto3>=1.36"]
 encryption = ["pyrage>=1.2"]
-all = ["pgbackup-guard[s3,encryption]"]
-dev = ["pgbackup-guard[all]", "pytest>=8", "pytest-xdist>=3", "ruff>=0.5"]
+all = ["backup-guard[s3,encryption]"]
+dev = ["backup-guard[all]", "pytest>=8", "pytest-xdist>=3", "ruff>=0.5"]
 
 [project.scripts]
-pgguard = "pgguard.cli:main"
+backup-guard = "backup_guard.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/adnannazir/pgbackup-guard"
-Changelog = "https://github.com/adnannazir/pgbackup-guard/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/adnannazir/backup-guard"
+Changelog = "https://github.com/adnannazir/backup-guard/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-pgguard = ["templates/*.j2"]
+backup_guard = ["templates/*.j2"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

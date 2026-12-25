@@ -1,9 +1,9 @@
 #!/bin/sh
 # Makes a bucket and a key pair for the demo, then starts the scheduler.
 set -eu
-backups=/var/lib/pgguard/backups
-[ -f "$backups/demo.key" ] || pgguard keygen -o "$backups/demo.key" > "$backups/demo.pub"
-/opt/pgguard/bin/python - <<'PY'
+backups=/var/lib/backup-guard/backups
+[ -f "$backups/demo.key" ] || backup-guard keygen -o "$backups/demo.key" > "$backups/demo.pub"
+/opt/backup-guard/bin/python - <<'PY'
 import os
 import boto3
 
@@ -17,4 +17,4 @@ s3 = boto3.client(
 if "backups" not in {b["Name"] for b in s3.list_buckets().get("Buckets", [])}:
     s3.create_bucket(Bucket="backups")
 PY
-exec pgguard schedule --now
+exec backup-guard schedule --now

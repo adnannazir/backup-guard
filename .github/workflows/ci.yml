@@ -67,10 +67,10 @@ jobs:
       - run: pip install -e '.[dev]'
       - name: All tests
         env:
-          PGGUARD_TEST_PGBIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
-          PGGUARD_TEST_S3_ENDPOINT: http://127.0.0.1:8333
-          PGGUARD_TEST_S3_KEY: demo-access-key
-          PGGUARD_TEST_S3_SECRET: demo-secret-key
+          BACKUP_GUARD_TEST_PGBIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+          BACKUP_GUARD_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+          BACKUP_GUARD_TEST_S3_KEY: demo-access-key
+          BACKUP_GUARD_TEST_S3_SECRET: demo-secret-key
         run: pytest -n auto -rs
 
   demo:
@@ -83,7 +83,7 @@ jobs:
         run: |
           docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build -d
           for _ in $(seq 60); do curl -sf http://127.0.0.1:9748/healthz && exit 0; sleep 3; done
-          docker compose logs pgguard
+          docker compose logs backup-guard
           exit 1
       - name: A broken backup must be noticed
         working-directory: demo

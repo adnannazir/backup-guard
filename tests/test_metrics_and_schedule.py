@@ -10,17 +10,17 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 
-from pgguard.cli import main, next_start
-from pgguard.config import Config, ConfigError, load_config
-from pgguard.lock import StorageLock
-from pgguard.manifest import save_state
-from pgguard.metrics import render_metrics, serve
-from pgguard.status import check_health
+from backup_guard.cli import main, next_start
+from backup_guard.config import Config, ConfigError, load_config
+from backup_guard.lock import StorageLock
+from backup_guard.manifest import save_state
+from backup_guard.metrics import render_metrics, serve
+from backup_guard.status import check_health
 
 from .conftest import make_run
 
 NOW = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
-LINE = re.compile(r'^pgguard_\w+\{(\w+="(\\.|[^"\\])*",?)*\} -?[\d.e+-]+$')
+LINE = re.compile(r'^backup_guard_\w+\{(\w+="(\\.|[^"\\])*",?)*\} -?[\d.e+-]+$')
 
 
 def config(storage, **extra):
@@ -28,7 +28,7 @@ def config(storage, **extra):
 
 
 def write(tmp_path, storage, more=""):
-    path = tmp_path / "pgguard.yml"
+    path = tmp_path / "backup-guard.yml"
     path.write_text(f"backup: {{storage: {storage}, min_free_space_gb: 0}}\n{more}")
     return path
 
@@ -46,8 +46,8 @@ def test_metrics_are_well_formed(storage):
     for line in lines:
         assert line.startswith("# ") or LINE.match(line), line
     names = [line.split("{")[0] for line in lines if not line.startswith("#")]
-    assert {"pgguard_healthy", "pgguard_last_good_timestamp_seconds"} <= set(names)
-    assert "pgguard_last_offsite_bytes" in names
+    assert {"backup_guard_healthy", "backup_guard_last_good_timestamp_seconds"} <= set(names)
+    assert "backup_guard_last_offsite_bytes" in names
     # each family is described once and stays together
     described = [line.split()[2] for line in lines if line.startswith("# TYPE")]
     assert len(described) == len(set(described))
@@ -56,7 +56,7 @@ def test_metrics_are_well_formed(storage):
 def test_metrics_with_no_backups(storage):
     cfg = config(storage)
     text = render_metrics(cfg, check_health(cfg, now=NOW))
-    assert re.search(r"^pgguard_healthy\{.*\} 0$", text, re.M)
+    assert re.search(r"^backup_guard_healthy\{.*\} 0$", text, re.M)
     assert "last_good" not in text
 
 
@@ -67,7 +67,7 @@ def test_http_server(storage):
     try:
         with urllib.request.urlopen(f"{base}/metrics", timeout=5) as resp:
             assert resp.headers["Content-Type"].startswith("text/plain; version=0.0.4")
-            assert b"pgguard_healthy" in resp.read()
+            assert b"backup_guard_healthy" in resp.read()
         with urllib.request.urlopen(f"{base}/healthz", timeout=5) as resp:
             assert resp.read() == b"ok\n"
         with pytest.raises(urllib.error.HTTPError) as err:
@@ -172,8 +172,8 @@ def test_a_crash_sends_an_alert(tmp_path, storage, command):
     path = write(tmp_path, storage, WEBHOOK)
     full = OSError(28, "No space left on device")
     with (
-        mock.patch("pgguard.cycle.run_backup", side_effect=full),
-        mock.patch("pgguard.alerts.send_webhook") as send,
+        mock.patch("backup_guard.cycle.run_backup", side_effect=full),
+        mock.patch("backup_guard.alerts.send_webhook") as send,
     ):
         result = run_cli(path, command)
     assert result.exit_code == 1
@@ -183,7 +183,7 @@ def test_a_crash_sends_an_alert(tmp_path, storage, command):
 
 def test_run_alerts_when_another_run_holds_the_lock(tmp_path, storage):
     path = write(tmp_path, storage, WEBHOOK)
-    with mock.patch("pgguard.alerts.send_webhook") as send, StorageLock(storage):
+    with mock.patch("backup_guard.alerts.send_webhook") as send, StorageLock(storage):
         assert run_cli(path, "run").exit_code == 3
         assert "another run is active" in send.call_args.args[1].title
         assert run_cli(path, "verify").exit_code == 3
@@ -235,9 +235,9 @@ def test_interrupted_run_is_reported_until_a_newer_one_works(storage):
 
 def test_unmounted_storage_is_refused(tmp_path, storage):
     more = f"\nsource: {{host: 127.0.0.1, port: 9}}\n{WEBHOOK}"
-    path = tmp_path / "pgguard.yml"
+    path = tmp_path / "backup-guard.yml"
     path.write_text(f"backup: {{storage: {storage}, require_mount: {storage}}}{more}")
-    with mock.patch("pgguard.alerts.send_webhook") as send:
+    with mock.patch("backup_guard.alerts.send_webhook") as send:
         assert run_cli(path, "backup").exit_code == 1
     assert "is not mounted" in send.call_args.args[1].details[0]
 
@@ -261,7 +261,7 @@ def test_status_of_a_shared_folder_shows_only_this_server(storage):
 
 
 def test_scheduler_survives_a_broken_health_check(tmp_path, storage):
-    from pgguard import cli
+    from backup_guard import cli
 
     cfg = config(storage, schedule={"backup_every": "1s"}, alerts={"webhook": {"url": "http://x"}})
     calls = SimpleNamespace(cycles=0)
@@ -277,7 +277,10 @@ def test_scheduler_survives_a_broken_health_check(tmp_path, storage):
 
     path = tmp_path / "c.yml"
     path.write_text(json.dumps(cfg.model_dump(mode="json", exclude_none=True)))
-    with mock.patch.object(cli, "do_cycle", cycle), mock.patch("pgguard.alerts.send_webhook") as s:
+    with (
+        mock.patch.object(cli, "do_cycle", cycle),
+        mock.patch("backup_guard.alerts.send_webhook") as s,
+    ):
         result = run_cli(path, "schedule", "--now")
     assert result.exit_code == 0, result.exception
     crashes = [c.args[1] for c in s.call_args_list if c.args[1].kind == "cycle"]

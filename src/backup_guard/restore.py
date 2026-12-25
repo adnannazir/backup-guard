@@ -95,7 +95,7 @@ def restore_cluster(
     """Unpack a physical backup into an empty folder, ready to be started."""
     _refuse_bad(run, force)
     if run.type != "physical":
-        raise RestoreError(f"backup {run.run_id} is a logical one; use `pgguard restore`")
+        raise RestoreError(f"backup {run.run_id} is a logical one; use `backup-guard restore`")
     oids = sorted(tablespace_oid(e) for e in run.files if e.get("kind") == "tablespace")
     if set(oids) != set(tablespaces):
         raise RestoreError(

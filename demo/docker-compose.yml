@@ -6,7 +6,7 @@
 #   docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 # Passwords below are for this throwaway demo only.
 
-name: pgguard-demo
+name: backup-guard-demo
 
 services:
   source-db:
@@ -38,8 +38,8 @@ services:
     ports:
       - "127.0.0.1:8025:8025"
 
-  pgguard:
-    image: pgbackup-guard:demo
+  backup-guard:
+    image: backup-guard:demo
     build:
       context: ..
       args:
@@ -48,9 +48,9 @@ services:
       SOURCE_PASSWORD: demo-source-password
       SCRATCH_PASSWORD: demo-scratch-password
     volumes:
-      - ./pgguard.demo.yml:/etc/pgguard/pgguard.yml:ro
-      - backups:/var/lib/pgguard/backups
-      - report:/var/lib/pgguard/report
+      - ./backup-guard.demo.yml:/etc/backup-guard/backup-guard.yml:ro
+      - backups:/var/lib/backup-guard/backups
+      - report:/var/lib/backup-guard/report
     ports:
       - "127.0.0.1:9748:9748"
     depends_on:
@@ -67,7 +67,7 @@ services:
         target: /usr/share/nginx/html
         read_only: true
         volume: {nocopy: true}
-    depends_on: [pgguard]
+    depends_on: [backup-guard]
     ports:
       - "127.0.0.1:8080:80"
 

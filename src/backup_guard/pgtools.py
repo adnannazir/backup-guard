@@ -83,7 +83,7 @@ def source_endpoint(source: SourceConfig) -> Endpoint:
         "port": str(source.port),
         "user": source.user,
         "dbname": source.maintenance_db,
-        "application_name": "pgbackup-guard",
+        "application_name": "backup-guard",
     }
     if source.sslmode:
         params["sslmode"] = source.sslmode
@@ -105,7 +105,7 @@ def target_endpoint(conninfo: str, password_env: str | None = None) -> Endpoint:
     embedded = params.pop("password", None)
     password = _password_from(password_env) if password_env else embedded
     register(password)
-    params["application_name"] = "pgbackup-guard"
+    params["application_name"] = "backup-guard"
     return Endpoint(make_conninfo("", **params), password)
 
 

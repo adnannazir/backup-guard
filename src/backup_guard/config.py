@@ -230,7 +230,7 @@ class EncryptionConfig(_Strict):
 
 class RemoteConfig(_Strict):
     bucket: str = Field(min_length=1)
-    prefix: str = Field(default="pgbackup-guard", description="Folder inside the bucket.")
+    prefix: str = Field(default="backup-guard", description="Folder inside the bucket.")
     endpoint_url: str | None = Field(
         default=None, description="For anything but AWS, e.g. https://minio.example.com:9000"
     )
@@ -279,7 +279,7 @@ class EmailConfig(_Strict):
     ssl: bool = False
     username: str | None = None
     password_env: str | None = None
-    sender: str = "pgguard@localhost"
+    sender: str = "backup-guard@localhost"
     to: list[str]
 
 
@@ -320,7 +320,7 @@ class MetricsConfig(_Strict):
     listen: str | None = Field(
         default=None,
         pattern=r"^(\[[0-9a-fA-F:]+\]|[^:\s]*):\d{1,5}$",
-        description="host:port for /metrics and /healthz while `pgguard schedule` runs.",
+        description="host:port for /metrics and /healthz while `backup-guard schedule` runs.",
     )
 
 

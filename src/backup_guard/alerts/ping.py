@@ -13,7 +13,7 @@ from .http import TIMEOUT, post
 
 def send_ping(cfg, event) -> None:
     if event.ok:
-        req = urllib.request.Request(cfg.url, headers={"User-Agent": "pgbackup-guard"})
+        req = urllib.request.Request(cfg.url, headers={"User-Agent": "backup-guard"})
         with urllib.request.urlopen(req, timeout=TIMEOUT):  # noqa: S310
             return
     post(cfg.url.rstrip("/") + "/fail", event.text().encode(), "text/plain")

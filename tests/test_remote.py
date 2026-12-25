@@ -1,7 +1,7 @@
 """Off-site copies against a real S3-compatible server.
 
-Set PGGUARD_TEST_S3_ENDPOINT, PGGUARD_TEST_S3_KEY and PGGUARD_TEST_S3_SECRET, for example
-for a throw-away MinIO container. Every test uses a bucket prefix of its own.
+Set BACKUP_GUARD_TEST_S3_ENDPOINT, BACKUP_GUARD_TEST_S3_KEY and BACKUP_GUARD_TEST_S3_SECRET, for
+example for a throw-away MinIO container. Every test uses a bucket prefix of its own.
 """
 
 from __future__ import annotations
@@ -16,19 +16,19 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from pgguard.config import Config, ConfigError
-from pgguard.crypto import CryptoError
-from pgguard.cycle import do_push, do_remote_prune, do_remote_test
-from pgguard.manifest import Run, is_good, list_runs, utcnow
-from pgguard.remote import RemoteError, RemoteStore, source_id
-from pgguard.status import check_health
+from backup_guard.config import Config, ConfigError
+from backup_guard.crypto import CryptoError
+from backup_guard.cycle import do_push, do_remote_prune, do_remote_test
+from backup_guard.manifest import Run, is_good, list_runs, utcnow
+from backup_guard.remote import RemoteError, RemoteStore, source_id
+from backup_guard.status import check_health
 
 from .conftest import make_run as make_fake_run
 from .test_integration import dump_of, invoke, make_config, write_config
 
-ENDPOINT = os.environ.get("PGGUARD_TEST_S3_ENDPOINT")
-BUCKET = "pgguard-tests"
-needs_s3 = pytest.mark.skipif(not ENDPOINT, reason="PGGUARD_TEST_S3_ENDPOINT is not set")
+ENDPOINT = os.environ.get("BACKUP_GUARD_TEST_S3_ENDPOINT")
+BUCKET = "backup-guard-tests"
+needs_s3 = pytest.mark.skipif(not ENDPOINT, reason="BACKUP_GUARD_TEST_S3_ENDPOINT is not set")
 
 pyrage = pytest.importorskip("pyrage")
 
@@ -45,8 +45,8 @@ def keys(tmp_path):
 
 @pytest.fixture
 def remote(monkeypatch):
-    monkeypatch.setenv("S3_KEY", os.environ["PGGUARD_TEST_S3_KEY"])
-    monkeypatch.setenv("S3_SECRET", os.environ["PGGUARD_TEST_S3_SECRET"])
+    monkeypatch.setenv("S3_KEY", os.environ["BACKUP_GUARD_TEST_S3_KEY"])
+    monkeypatch.setenv("S3_SECRET", os.environ["BACKUP_GUARD_TEST_S3_SECRET"])
     return {
         "bucket": BUCKET,
         "prefix": f"test/{uuid.uuid4().hex}",
@@ -345,7 +345,7 @@ def test_settings_are_checked():
 
 
 def test_a_secret_key_is_refused_as_recipient():
-    from pgguard.crypto import parse_recipients
+    from backup_guard.crypto import parse_recipients
 
     secret = str(pyrage.x25519.Identity.generate())
     with pytest.raises(CryptoError) as err:
@@ -358,7 +358,7 @@ def test_a_secret_key_is_refused_as_recipient():
 
 
 def test_truncated_age_file_is_refused(tmp_path, keys):
-    from pgguard.crypto import decrypt_file, encrypt_file, load_identities, parse_recipients
+    from backup_guard.crypto import decrypt_file, encrypt_file, load_identities, parse_recipients
 
     plain, sealed = tmp_path / "plain", tmp_path / "sealed"
     plain.write_bytes(os.urandom(300_000))
@@ -379,8 +379,8 @@ def test_the_bucket_does_not_name_the_server():
 def test_keygen(tmp_path):
     from click.testing import CliRunner
 
-    from pgguard.cli import main
-    from pgguard.crypto import is_exposed, load_identities, parse_recipients
+    from backup_guard.cli import main
+    from backup_guard.crypto import is_exposed, load_identities, parse_recipients
 
     path = tmp_path / "new.key"
     result = CliRunner().invoke(main, ["keygen", "-o", str(path)])

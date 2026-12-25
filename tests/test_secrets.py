@@ -8,14 +8,14 @@ from unittest import mock
 
 import pytest
 
-from pgguard import secrets
-from pgguard.alerts import Event, notify
-from pgguard.config import AlertsConfig, Config, ConfigError, load_config
-from pgguard.manifest import write_json_atomic
-from pgguard.pgtools import PgToolError, run_tool, target_endpoint
-from pgguard.report import render_html, write_report
-from pgguard.secrets import mask
-from pgguard.status import check_health
+from backup_guard import secrets
+from backup_guard.alerts import Event, notify
+from backup_guard.config import AlertsConfig, Config, ConfigError, load_config
+from backup_guard.manifest import write_json_atomic
+from backup_guard.pgtools import PgToolError, run_tool, target_endpoint
+from backup_guard.report import render_html, write_report
+from backup_guard.secrets import mask
+from backup_guard.status import check_health
 
 from .conftest import make_run
 
@@ -70,7 +70,7 @@ def test_mask(text):
 
 def test_registered_values_are_masked_in_logs(caplog):
     secrets.register("s3cr3t-token")
-    logger = logging.getLogger("pgguard.test")
+    logger = logging.getLogger("backup-guard.test")
     caplog.handler.addFilter(flt := secrets.MaskFilter())
     try:
         logger.error("got %s", "s3cr3t-token")
@@ -110,7 +110,7 @@ def test_client_tools_do_not_get_unrelated_secrets(tmp_path, monkeypatch):
 def test_alerts_are_masked_and_stay_on_one_subject_line():
     secrets.register("s3cr3t-token")
     cfg = AlertsConfig(webhook={"url": "http://hooks.invalid/x"}, label="shop\nprod")
-    with mock.patch("pgguard.alerts.webhook.post_json") as post:
+    with mock.patch("backup_guard.alerts.webhook.post_json") as post:
         notify(cfg, Event("backup", False, "failed: s3cr3t-token", ["password=hunter22"]))
     payload = str(post.call_args.args[1])
     assert "s3cr3t-token" not in payload and "hunter22" not in payload
@@ -119,7 +119,7 @@ def test_alerts_are_masked_and_stay_on_one_subject_line():
 
 def test_slack_text_is_escaped():
     cfg = AlertsConfig(slack={"webhook_url": "https://hooks.slack.invalid/x"})
-    with mock.patch("pgguard.alerts.slack.post_json") as post:
+    with mock.patch("backup_guard.alerts.slack.post_json") as post:
         notify(cfg, Event("backup", False, "backup failed", ["<!channel>: boom"]))
     assert "<!channel>" not in post.call_args.args[1]["text"]
 

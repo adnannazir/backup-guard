@@ -2,7 +2,7 @@
 
 ## The cycle
 
-`pgguard run` does this, one run at a time per storage folder:
+`backup-guard run` does this, one run at a time per storage folder:
 
 1. **Back up.** Each database is dumped into a `.partial` folder. Rows are counted in the same
    snapshot that `pg_dump` uses, so the numbers describe exactly what is in the dump. When a
@@ -69,7 +69,7 @@ checked with the server's start time, not its address. For each database:
 
 Ownership and grants are not restored in the test, because the roles do not exist there.
 
-**Physical backups** are unpacked on the machine where pgguard runs and started there. The copy
+**Physical backups** are unpacked on the machine where backup-guard runs and started there. The copy
 gets a configuration of its own: no network, no WAL archiving, no replication, no preloaded
 libraries, and its tablespaces in new folders. Then:
 

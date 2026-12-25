@@ -1,6 +1,6 @@
 import pytest
 
-from pgguard.config import ConfigError, load_config
+from backup_guard.config import ConfigError, load_config
 
 MINIMAL = """
 backup:
@@ -9,7 +9,7 @@ backup:
 
 
 def write(tmp_path, text):
-    path = tmp_path / "pgguard.yml"
+    path = tmp_path / "backup-guard.yml"
     path.write_text(text)
     return path
 

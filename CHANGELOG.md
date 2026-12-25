@@ -2,6 +2,7 @@
 
 ## 0.2.0
 
+**New name:** pgbackup-guard is now backup-guard, and the command `pgguard` is now `backup-guard`.
 See [Upgrading from 0.1](docs/upgrade-0.2.md).
 
 ### Fixed: could lose a good backup

@@ -1,46 +1,46 @@
-# Alert rules for pgbackup-guard. Adjust the times to your schedule: these fit daily backups.
+# Alert rules for backup-guard. Adjust the times to your schedule: these fit daily backups.
 groups:
-  - name: pgbackup-guard
+  - name: backup-guard
     rules:
       - alert: PostgresBackupProblem
-        expr: pgguard_healthy == 0
+        expr: backup_guard_healthy == 0
         for: 5m
         labels: {severity: critical}
         annotations:
           summary: "Backups of {{ $labels.server }} need attention"
-          description: "Run `pgguard status` on the backup server to see what is wrong."
+          description: "Run `backup-guard status` on the backup server to see what is wrong."
 
       - alert: PostgresBackupTooOld
-        expr: time() - pgguard_last_good_timestamp_seconds{type="logical"} > 26 * 3600
+        expr: time() - backup_guard_last_good_timestamp_seconds{type="logical"} > 26 * 3600
         labels: {severity: critical}
         annotations:
           summary: "No good backup of {{ $labels.server }} for more than 26 hours"
 
       - alert: PostgresBackupNotWatched
-        expr: time() - pgguard_checked_timestamp_seconds > 26 * 3600
+        expr: time() - backup_guard_checked_timestamp_seconds > 26 * 3600
         labels: {severity: critical}
         annotations:
-          summary: "pgbackup-guard for {{ $labels.server }} has stopped updating its metrics"
+          summary: "backup-guard for {{ $labels.server }} has stopped updating its metrics"
 
       - alert: PostgresBackupMetricsMissing
-        expr: absent(pgguard_healthy)
+        expr: absent(backup_guard_healthy)
         for: 1h
         labels: {severity: critical}
         annotations:
-          summary: "There are no pgbackup-guard metrics at all"
+          summary: "There are no backup-guard metrics at all"
 
       - alert: PostgresDumpShrank
         expr: |
-          pgguard_database_dump_bytes < 0.5 * pgguard_database_dump_bytes offset 1d
-            and pgguard_database_dump_bytes offset 1d > 10e6
+          backup_guard_database_dump_bytes < 0.5 * backup_guard_database_dump_bytes offset 1d
+            and backup_guard_database_dump_bytes offset 1d > 10e6
         labels: {severity: warning}
         annotations:
           summary: "The dump of {{ $labels.database }} is less than half of yesterday's size"
 
       - alert: PostgresBackupDiskFilling
         expr: |
-          pgguard_storage_free_bytes
-            < on (server) 2 * sum by (server) (pgguard_last_good_bytes)
+          backup_guard_storage_free_bytes
+            < on (server) 2 * sum by (server) (backup_guard_last_good_bytes)
         labels: {severity: warning}
         annotations:
           summary: "Less space than two more backups need for {{ $labels.server }}"

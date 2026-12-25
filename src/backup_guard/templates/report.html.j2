@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="60">
 <meta name="robots" content="noindex">
-<title>{% if label %}{{ label }} · {% endif %}{{ 'Healthy' if health.ok else 'PROBLEMS' }} · pgbackup-guard</title>
+<title>{% if label %}{{ label }} · {% endif %}{{ 'Healthy' if health.ok else 'PROBLEMS' }} · backup-guard</title>
 <style>
   :root { color-scheme: light dark;
     --bg:#fff; --panel:#f6f8fa; --text:#1f2328; --muted:#59636e; --line:#d1d9e0;
@@ -41,7 +41,7 @@
 <body>
 <main>
   <h1>{% if label %}{{ label }} · {% endif %}PostgreSQL backups</h1>
-  <div class="muted">Made {{ generated }} by pgbackup-guard {{ version }}. If that is long ago, pgguard itself has stopped.</div>
+  <div class="muted">Made {{ generated }} by backup-guard {{ version }}. If that is long ago, backup-guard itself has stopped.</div>
 
   {% if health.ok %}
   <div class="banner ok">✓ Healthy</div>

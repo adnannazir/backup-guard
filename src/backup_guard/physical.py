@@ -111,7 +111,7 @@ def run_physical_backup(cfg: Config) -> Run:
         "--wal-method=stream",
         f"--checkpoint={opts.checkpoint}",
         "--manifest-checksums=SHA256",
-        f"--label=pgbackup-guard {run.run_id}",
+        f"--label=backup-guard {run.run_id}",
     ]
     if opts.compress:  # version 15 refuses level 0; no option at all means no compression
         args += ["-Z", str(opts.compress)]

@@ -1,13 +1,13 @@
-# pgbackup-guard
+# backup-guard
 
 **PostgreSQL backups that prove they can be restored.**
 
-[![CI](https://github.com/adnannazir/pgbackup-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/adnannazir/pgbackup-guard/actions/workflows/ci.yml)
+[![CI](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml)
 ![PostgreSQL 14 to 19](https://img.shields.io/badge/PostgreSQL-14%20to%2019-336791)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-pgbackup-guard backs up your PostgreSQL server, **restores the newest backup in a scratch
+backup-guard backs up your PostgreSQL server, **restores the newest backup in a scratch
 place and checks the data**, copies it encrypted to S3 storage, deletes old backups safely, and
 tells you the moment anything goes wrong.
 
@@ -16,7 +16,7 @@ tells you the moment anything goes wrong.
 ## Why
 
 - **A backup you never restored is a guess.** Files can be truncated, corrupted or missing a
-  table, and you find out on the worst day. pgbackup-guard restores on a schedule, compares row
+  table, and you find out on the worst day. backup-guard restores on a schedule, compares row
   counts with the source, and tells you how long it took.
 - **Clean-up scripts delete the wrong things.** Retention here never touches your last good
   backup, and stops deleting altogether when something looks wrong.
@@ -26,13 +26,13 @@ tells you the moment anything goes wrong.
 ## Try it in two minutes
 
 ```bash
-git clone https://github.com/adnannazir/pgbackup-guard
-cd pgbackup-guard/demo
+git clone https://github.com/adnannazir/backup-guard
+cd backup-guard/demo
 docker compose up --build
 ```
 
 This starts a database with generated shop data, a scratch server, a test mail inbox, and
-pgbackup-guard making a backup every 2 minutes.
+backup-guard making a backup every 2 minutes.
 
 | Open | What you see |
 | --- | --- |
@@ -68,33 +68,33 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 
 Nothing is locked in: the files are ordinary `pg_dump` archives, `pg_basebackup` tar files and
 [age](https://age-encryption.org) files, so you can
-[restore by hand](docs/restore.md#without-pgbackup-guard) without this tool.
+[restore by hand](docs/restore.md#without-backup-guard) without this tool.
 
 ## Install
 
 **Docker.** The image holds the PostgreSQL programs. Choose the major version of your server:
 
 ```bash
-docker build --build-arg PG_MAJOR=17 -t pgbackup-guard .
-docker run --rm -v ./pgguard.yml:/etc/pgguard/pgguard.yml:ro \
-  -v pgguard-backups:/var/lib/pgguard/backups \
-  -e SOURCE_PASSWORD -e SCRATCH_PASSWORD pgbackup-guard run
+docker build --build-arg PG_MAJOR=17 -t backup-guard .
+docker run --rm -v ./backup-guard.yml:/etc/backup-guard/backup-guard.yml:ro \
+  -v backup-guard-backups:/var/lib/backup-guard/backups \
+  -e SOURCE_PASSWORD -e SCRATCH_PASSWORD backup-guard run
 ```
 
 **pip.** Needs the PostgreSQL client programs on the PATH:
 
 ```bash
-pip install "pgbackup-guard[all] @ git+https://github.com/adnannazir/pgbackup-guard"
-pgguard -c /etc/pgguard/pgguard.yml doctor
+pip install "backup-guard[all] @ git+https://github.com/adnannazir/backup-guard"
+backup-guard -c /etc/backup-guard/backup-guard.yml doctor
 ```
 
 Leave out `[all]` if you need neither S3 nor encryption. Run it as an ordinary user such as
 `postgres`, not as root.
 
-`pgguard doctor` checks the config, connections, rights, versions, disk and alert channels before
-the first real run. Then start `pgguard run` from [cron](examples/cron), a
+`backup-guard doctor` checks the config, connections, rights, versions, disk and alert channels before
+the first real run. Then start `backup-guard run` from [cron](examples/cron), a
 [systemd timer](examples/systemd) or a [Kubernetes CronJob](examples/kubernetes-cronjob.yml), or
-keep `pgguard schedule` running in a container.
+keep `backup-guard schedule` running in a container.
 
 ## Configuration
 
@@ -128,7 +128,7 @@ remote:                             # optional: off-site copies
   prefix: shop-prod
   region: eu-central-1
   encryption:
-    recipients: [age1...]           # from `pgguard keygen`; keep the secret key elsewhere
+    recipients: [age1...]           # from `backup-guard keygen`; keep the secret key elsewhere
 
 alerts:
   label: shop-prod
@@ -142,22 +142,22 @@ Every option is in [docs/configuration.md](docs/configuration.md).
 
 | Command | What it does |
 | --- | --- |
-| `pgguard doctor` | Check everything before the first run. `--send-test-alert` tries the alert channels |
-| `pgguard run` | The full cycle: back up, verify, restore-test when due, copy off-site, prune, report |
-| `pgguard schedule` | Stay running and do the cycle on schedule |
-| `pgguard status` | Is everything fine? Exits 1 when it is not. Also `--json` |
-| `pgguard check` | Alert when backups are stale or failing. Run it hourly, apart from `run` |
-| `pgguard list [--remote]` | The backups here, or off-site |
-| `pgguard backup [--type physical]` | One backup now |
-| `pgguard verify [RUN] [--all] [--remote]` | Read the files again and compare checksums |
-| `pgguard restore-test [RUN] [--remote]` | Restore in a scratch place and check, now |
-| `pgguard restore [RUN] -d DB --to CONNINFO` | Restore one database into a new one |
-| `pgguard restore-cluster [RUN] -D FOLDER` | Unpack a cluster copy, ready to start |
-| `pgguard push`, `pgguard fetch [RUN] -o FOLDER` | Copy to, or bring back from, off-site storage |
-| `pgguard keygen -o FILE` | Make a key pair for encryption |
-| `pgguard prune [--dry-run] [--remote]` | Apply the retention rules |
-| `pgguard delete RUN` | Delete one backup, for example a damaged one |
-| `pgguard report`, `pgguard metrics` | Write the HTML page, print the metrics |
+| `backup-guard doctor` | Check everything before the first run. `--send-test-alert` tries the alert channels |
+| `backup-guard run` | The full cycle: back up, verify, restore-test when due, copy off-site, prune, report |
+| `backup-guard schedule` | Stay running and do the cycle on schedule |
+| `backup-guard status` | Is everything fine? Exits 1 when it is not. Also `--json` |
+| `backup-guard check` | Alert when backups are stale or failing. Run it hourly, apart from `run` |
+| `backup-guard list [--remote]` | The backups here, or off-site |
+| `backup-guard backup [--type physical]` | One backup now |
+| `backup-guard verify [RUN] [--all] [--remote]` | Read the files again and compare checksums |
+| `backup-guard restore-test [RUN] [--remote]` | Restore in a scratch place and check, now |
+| `backup-guard restore [RUN] -d DB --to CONNINFO` | Restore one database into a new one |
+| `backup-guard restore-cluster [RUN] -D FOLDER` | Unpack a cluster copy, ready to start |
+| `backup-guard push`, `backup-guard fetch [RUN] -o FOLDER` | Copy to, or bring back from, off-site storage |
+| `backup-guard keygen -o FILE` | Make a key pair for encryption |
+| `backup-guard prune [--dry-run] [--remote]` | Apply the retention rules |
+| `backup-guard delete RUN` | Delete one backup, for example a damaged one |
+| `backup-guard report`, `backup-guard metrics` | Write the HTML page, print the metrics |
 
 Exit codes: `0` all good, `1` something failed, `2` config error, `3` another run is in progress.
 
@@ -181,7 +181,7 @@ saving only the rows this user may see.
   you cannot recover to a chosen minute. If you need that, use
   [pgBackRest](https://pgbackrest.org), [Barman](https://pgbarman.org) or
   [WAL-G](https://github.com/wal-g/wal-g), which are also the better choice for very large
-  databases. pgbackup-guard can still run beside them as an independent, tested copy.
+  databases. backup-guard can still run beside them as an independent, tested copy.
 - **Role passwords** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
   Set them again after rebuilding a server from dumps. Physical backups contain them.
 - **Local backups are not encrypted**, only the off-site copies. Protect the storage folder and

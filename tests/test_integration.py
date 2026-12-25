@@ -13,13 +13,13 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-from pgguard.backup import run_backup
-from pgguard.cli import main
-from pgguard.config import Config
-from pgguard.manifest import list_runs
-from pgguard.pgtools import Endpoint, run_tool
-from pgguard.restore_test import RestoreTestError, run_restore_test
-from pgguard.verify import verify_run
+from backup_guard.backup import run_backup
+from backup_guard.cli import main
+from backup_guard.config import Config
+from backup_guard.manifest import list_runs
+from backup_guard.pgtools import Endpoint, run_tool
+from backup_guard.restore_test import RestoreTestError, run_restore_test
+from backup_guard.verify import verify_run
 
 from .clusters import PASSWORD
 
@@ -44,7 +44,7 @@ def make_config(tmp_path, server, target, databases=("shop",), **extra) -> Confi
 
 
 def write_config(tmp_path, cfg: Config):
-    path = tmp_path / "pgguard.yml"
+    path = tmp_path / "backup-guard.yml"
     path.write_text(yaml.safe_dump(cfg.model_dump(mode="json", exclude_none=True)))
     return path
 
@@ -115,7 +115,7 @@ def test_no_password_in_any_command_line(tmp_path, source, scratch, shop, monkey
         seen.append(" ".join(map(str, cmd)))
         return real(cmd, **kwargs)
 
-    monkeypatch.setattr("pgguard.pgtools.subprocess.run", spy)
+    monkeypatch.setattr("backup_guard.pgtools.subprocess.run", spy)
     cfg = make_config(tmp_path, source, scratch)
     assert run_restore_test(cfg, run_backup(cfg))["ok"]
     assert any("pg_restore" in line for line in seen)
@@ -160,7 +160,7 @@ def test_truncated_globals_are_detected(tmp_path, source, scratch, shop):
     path = run.path / "globals.sql"
     path.write_text(path.read_text()[:300])
     entry = next(f for f in run.files if f["kind"] == "globals")
-    from pgguard.manifest import sha256_file
+    from backup_guard.manifest import sha256_file
 
     entry.update(size=path.stat().st_size, sha256=sha256_file(path))  # as if written like this
     assert any("not complete" in p for p in verify_run(run)["problems"])
@@ -217,7 +217,7 @@ def test_copy_is_dropped_even_when_the_test_breaks(tmp_path, source, scratch, sh
     def broken(*_args):
         raise RuntimeError("surprise")
 
-    monkeypatch.setattr("pgguard.restore_test._row_checks", broken)
+    monkeypatch.setattr("backup_guard.restore_test._row_checks", broken)
     result = run_restore_test(cfg, run)
     assert not result["ok"] and "surprise" in checks_of(result)["restore"]["detail"]
     assert scratch.databases() == before
@@ -235,7 +235,7 @@ def test_excluded_tables_are_not_missed(tmp_path, source, scratch, shop):
 def test_a_table_that_pg_dump_leaves_out_fails_the_backup(
     tmp_path, source, scratch, shop, monkeypatch
 ):
-    monkeypatch.setattr("pgguard.backup.archive_table_names", lambda toc: {"public notes"})
+    monkeypatch.setattr("backup_guard.backup.archive_table_names", lambda toc: {"public notes"})
     run = run_backup(make_config(tmp_path, source, scratch))
     assert run.status == "failed"
     assert "left out 1 table(s): sales." in run.data["errors"][0]
@@ -349,7 +349,7 @@ def test_a_locked_table_gives_a_clear_error(tmp_path, source, scratch, shop):
 
 
 def test_hanging_tool_is_stopped(tmp_path):
-    from pgguard.pgtools import PgToolError
+    from backup_guard.pgtools import PgToolError
 
     with pytest.raises(PgToolError, match="stopped after 0.2 seconds"):
         run_tool([sys.executable, "-c", "import time; time.sleep(60)"], Endpoint(""), timeout=0.2)
@@ -361,14 +361,14 @@ def test_cli_full_cycle(tmp_path, source, scratch, shop):
         source,
         scratch,
         schedule={"report_path": str(tmp_path / "report" / "index.html")},
-        metrics={"textfile": str(tmp_path / "pgguard.prom")},
+        metrics={"textfile": str(tmp_path / "backup-guard.prom")},
     )
     path = write_config(tmp_path, cfg)
 
     output = invoke(path, "run")
     assert "restored and checked" in output
     assert (tmp_path / "report" / "index.html").read_text().count("✓ Healthy") == 1
-    assert "pgguard_healthy" in (tmp_path / "pgguard.prom").read_text()
+    assert "backup_guard_healthy" in (tmp_path / "backup-guard.prom").read_text()
     assert json.loads(invoke(path, "status", "--json"))["ok"] is True
 
     for _ in range(3):
@@ -404,7 +404,7 @@ def test_killed_backup_leaves_no_client_running(tmp_path, source, scratch, shop)
     path = write_config(tmp_path, cfg)
     with source.connect("shop") as conn:
         conn.execute("begin; lock table public.notes in access exclusive mode")
-        code = "from pgguard.cli import main; main()"
+        code = "from backup_guard.cli import main; main()"
         proc = subprocess.Popen([sys.executable, "-c", code, "-c", str(path), "backup"])
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not list((tmp_path / "backups").glob("*.partial")):

@@ -2,12 +2,12 @@ import json
 
 import pytest
 
-from pgguard.backup import dump_filenames
-from pgguard.lock import LockBusy, StorageLock
-from pgguard.manifest import Run, find_run, list_runs, sha256_file
-from pgguard.pgtools import archive_table_names
-from pgguard.restore_test import _only_harmless, scratch_name
-from pgguard.secrets import mask
+from backup_guard.backup import dump_filenames
+from backup_guard.lock import LockBusy, StorageLock
+from backup_guard.manifest import Run, find_run, list_runs, sha256_file
+from backup_guard.pgtools import archive_table_names
+from backup_guard.restore_test import _only_harmless, scratch_name
+from backup_guard.secrets import mask
 
 
 def test_mask_hides_passwords():
@@ -59,7 +59,7 @@ def test_run_save_roundtrip(storage):
 
 def test_scratch_name_is_safe_and_short():
     name = scratch_name("My-Very Long Database Name With Ünicode And More", "2026-12-15T020000Z")
-    assert name.startswith("pgguard_rt_my_very_long_database_na_")
+    assert name.startswith("backup_guard_rt_my_very_long_database_na_")
     assert name.endswith("20261215020000")
     assert len(name) <= 63
     assert all(c.isalnum() or c == "_" for c in name)

@@ -2,7 +2,7 @@ from datetime import timedelta
 
 import pytest
 
-from pgguard.durations import human_duration, human_size, parse_duration
+from backup_guard.durations import human_duration, human_size, parse_duration
 
 
 @pytest.mark.parametrize(

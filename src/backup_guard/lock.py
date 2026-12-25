@@ -9,13 +9,13 @@ from types import TracebackType
 
 
 class LockBusy(Exception):
-    """Another pgguard process holds the lock."""
+    """Another backup-guard process holds the lock."""
 
 
 def is_locked(storage: Path) -> bool:
-    """True when a pgguard run is working in this folder right now, or we cannot tell."""
+    """True when a backup-guard run is working in this folder right now, or we cannot tell."""
     try:
-        with (storage / ".pgguard.lock").open("a+") as fh:
+        with (storage / ".backup-guard.lock").open("a+") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return False
     except OSError:
@@ -24,7 +24,7 @@ def is_locked(storage: Path) -> bool:
 
 class StorageLock:
     def __init__(self, storage: Path) -> None:
-        self.path = storage / ".pgguard.lock"
+        self.path = storage / ".backup-guard.lock"
         self._fh = None
 
     def __enter__(self) -> StorageLock:
@@ -35,7 +35,7 @@ class StorageLock:
         except BlockingIOError as exc:
             self._fh.close()
             self._fh = None
-            raise LockBusy(f"another pgguard run is using {self.path.parent}") from exc
+            raise LockBusy(f"another backup-guard run is using {self.path.parent}") from exc
         self._fh.seek(0)
         self._fh.truncate()
         self._fh.write(f"{os.getpid()}\n")

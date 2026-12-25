@@ -11,9 +11,9 @@ import time
 
 import pytest
 
-from pgguard.cycle import do_backup, do_restore_test
-from pgguard.manifest import list_runs, sha256_file
-from pgguard.physical import (
+from backup_guard.cycle import do_backup, do_restore_test
+from backup_guard.manifest import list_runs, sha256_file
+from backup_guard.physical import (
     ArchiveError,
     check_cluster,
     point_tablespaces,
@@ -21,9 +21,9 @@ from pgguard.physical import (
     run_physical_backup,
     walk_archive,
 )
-from pgguard.physical_test import find_bin_dir, run_physical_test
-from pgguard.restore_test import RestoreTestError
-from pgguard.verify import verify_run
+from backup_guard.physical_test import find_bin_dir, run_physical_test
+from backup_guard.restore_test import RestoreTestError
+from backup_guard.verify import verify_run
 
 from .clusters import Cluster, find_bin
 from .test_integration import checks_of, invoke, make_config, write_config

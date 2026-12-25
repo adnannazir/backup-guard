@@ -29,10 +29,10 @@ class _Page:
         if value is None:
             return
         family = self._families.setdefault(
-            name, [f"# HELP pgguard_{name} {help_text}", f"# TYPE pgguard_{name} gauge"]
+            name, [f"# HELP backup_guard_{name} {help_text}", f"# TYPE backup_guard_{name} gauge"]
         )
         text = ",".join(f'{key}="{_escape(str(val))}"' for key, val in labels.items())
-        family.append(f"pgguard_{name}{{{text}}} {float(value):.10g}")
+        family.append(f"backup_guard_{name}{{{text}}} {float(value):.10g}")
 
     def text(self) -> str:
         return "\n".join(line for lines in self._families.values() for line in lines) + "\n"
@@ -94,8 +94,8 @@ def _add_kind(page: _Page, kind: KindHealth, labels: dict[str, str]) -> None:
 def render_metrics(cfg: Config, health: Health) -> str:
     page = _Page()
     base = {"server": cfg.alerts.label or cfg.source.key}
-    page.add("info", "Version of pgbackup-guard.", 1, **base, version=__version__)
-    page.add("healthy", "1 if `pgguard status` finds no problem.", health.ok, **base)
+    page.add("info", "Version of backup-guard.", 1, **base, version=__version__)
+    page.add("healthy", "1 if `backup-guard status` finds no problem.", health.ok, **base)
     page.add("problems", "Number of problems found.", len(health.problems), **base)
     page.add("checked_timestamp_seconds", "When this was made.", _stamp(health.checked_at), **base)
     try:
@@ -122,7 +122,7 @@ def serve(cfg: Config, listen: str, health: Callable[[], Health] | None = None):
     look = health or (lambda: check_health(cfg))
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "pgbackup-guard"
+        server_version = "backup-guard"
         sys_version = ""
         timeout = 15
 

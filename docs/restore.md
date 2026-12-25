@@ -6,8 +6,8 @@ does not exist yet, or a cluster in an empty folder. Nothing that exists is chan
 First see what you have:
 
 ```bash
-pgguard list              # on this machine
-pgguard list --remote     # off-site
+backup-guard list              # on this machine
+backup-guard list --remote     # off-site
 ```
 
 A backup is named after its start in UTC, for example `2026-12-15T020000Z`. Commands take the
@@ -17,7 +17,7 @@ newest good one when you leave the name out.
 
 ```bash
 export PGPW=...
-pgguard restore 2026-12-15T020000Z -d shop \
+backup-guard restore 2026-12-15T020000Z -d shop \
   --to "host=db.example.internal user=postgres" --password-env PGPW --as shop_restored --jobs 4
 ```
 
@@ -41,7 +41,7 @@ Fastest when everything is lost. You need the same major version of PostgreSQL a
 of machine (CPU architecture, and an operating system with the same locales).
 
 ```bash
-pgguard restore-cluster -D /var/lib/postgresql/17/restored
+backup-guard restore-cluster -D /var/lib/postgresql/17/restored
 ```
 
 Every file is compared with PostgreSQL's `backup_manifest`, then `pg_verifybackup` reads the WAL.
@@ -68,7 +68,7 @@ Works across major versions and machines, and is how you move to a newer Postgre
 ```bash
 initdb ...                                   # or your distribution's way
 psql -d postgres -f globals.sql              # roles and tablespaces
-pgguard restore -d shop --to "host=/var/run/postgresql user=postgres" --jobs 4
+backup-guard restore -d shop --to "host=/var/run/postgresql user=postgres" --jobs 4
 ```
 
 Repeat the last line for each database. `globals.sql` has no role passwords unless you set
@@ -79,7 +79,7 @@ Repeat the last line for each database. `globals.sql` has no role passwords unle
 You need three things: access to the bucket, the secret key, and this tool on any machine.
 
 ```bash
-pip install "pgbackup-guard[all] @ git+https://github.com/adnannazir/pgbackup-guard"
+pip install "backup-guard[all] @ git+https://github.com/adnannazir/backup-guard"
 ```
 
 ```yaml
@@ -95,9 +95,9 @@ source: {host: db.example.internal}   # as it was, so its backups are recognised
 ```
 
 ```bash
-pgguard -c recovery.yml list --remote
-pgguard -c recovery.yml fetch -o /srv/recovery --identity secret.key
-pgguard restore --from /srv/recovery/2026-12-15T020000Z -d shop --to "host=newdb user=postgres"
+backup-guard -c recovery.yml list --remote
+backup-guard -c recovery.yml fetch -o /srv/recovery --identity secret.key
+backup-guard restore --from /srv/recovery/2026-12-15T020000Z -d shop --to "host=newdb user=postgres"
 ```
 
 If `list --remote` is empty because the server's address in `source` differs from the original,
@@ -105,7 +105,7 @@ If `list --remote` is empty because the server's address in `source` differs fro
 
 **Test this now**, with the secret key taken from where you really keep it.
 
-## Without pgbackup-guard
+## Without backup-guard
 
 The files are in standard formats.
 

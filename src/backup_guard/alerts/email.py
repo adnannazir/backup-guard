@@ -15,7 +15,7 @@ def build_message(cfg, event) -> EmailMessage:
     msg["From"] = cfg.sender
     msg["To"] = ", ".join(cfg.to)
     msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid("pgguard")
+    msg["Message-ID"] = make_msgid("backup-guard")
     msg.set_content(event.text())
     return msg
 

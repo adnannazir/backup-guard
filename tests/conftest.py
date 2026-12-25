@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from pgguard import secrets
-from pgguard.manifest import RUN_ID_FORMAT, Run
+from backup_guard import secrets
+from backup_guard.manifest import RUN_ID_FORMAT, Run
 
 from . import clusters
 

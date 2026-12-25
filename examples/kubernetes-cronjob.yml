@@ -1,21 +1,21 @@
 # Nightly backup cycle in Kubernetes. Backups go to a PersistentVolumeClaim.
 # Create the secret first (one --from-literal for each variable that the config names):
-#   kubectl create secret generic pgguard --from-literal=SOURCE_PASSWORD=... \
+#   kubectl create secret generic backup-guard --from-literal=SOURCE_PASSWORD=... \
 #     --from-literal=SCRATCH_PASSWORD=... --from-literal=SLACK_WEBHOOK_URL=...
 # A CronJob that never starts sends no alert, so also set alerts.ping or watch it from outside.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: pgguard-config
+  name: backup-guard-config
 data:
-  pgguard.yml: |
+  backup-guard.yml: |
     source:
       host: postgres.default.svc.cluster.local
       user: backup_user
       password_env: SOURCE_PASSWORD
     backup:
       # A folder inside the volume, because the volume itself belongs to root.
-      storage: /var/lib/pgguard/backups/pg
+      storage: /var/lib/backup-guard/backups/pg
     restore_test:
       target: host=pg-scratch.default.svc.cluster.local user=postgres dbname=postgres
       password_env: SCRATCH_PASSWORD
@@ -26,7 +26,7 @@ data:
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: pgbackup-guard
+  name: backup-guard
 spec:
   schedule: "15 2 * * *"
   concurrencyPolicy: Forbid
@@ -42,19 +42,19 @@ spec:
             runAsGroup: 999
             fsGroup: 999
           containers:
-            - name: pgguard
-              image: registry.example.com/pgbackup-guard:16   # build it from this repo first
+            - name: backup-guard
+              image: registry.example.com/backup-guard:16   # build it from this repo first
               args: ["run"]
               securityContext:
                 allowPrivilegeEscalation: false
                 capabilities: {drop: ["ALL"]}
               envFrom:
-                - secretRef: {name: pgguard}
+                - secretRef: {name: backup-guard}
               volumeMounts:
-                - {name: config, mountPath: /etc/pgguard, readOnly: true}
-                - {name: backups, mountPath: /var/lib/pgguard/backups}
+                - {name: config, mountPath: /etc/backup-guard, readOnly: true}
+                - {name: backups, mountPath: /var/lib/backup-guard/backups}
           volumes:
             - name: config
-              configMap: {name: pgguard-config}
+              configMap: {name: backup-guard-config}
             - name: backups
-              persistentVolumeClaim: {claimName: pgguard-backups}
+              persistentVolumeClaim: {claimName: backup-guard-backups}

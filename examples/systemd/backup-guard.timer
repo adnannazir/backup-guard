@@ -1,5 +1,5 @@
 [Unit]
-Description=Run pgbackup-guard nightly
+Description=Run backup-guard nightly
 
 [Timer]
 OnCalendar=*-*-* 02:15:00

@@ -27,7 +27,7 @@ def _pyrage():
         import pyrage.x25519
     except ImportError as exc:
         raise CryptoError(
-            "encryption needs the pyrage package: pip install 'pgbackup-guard[encryption]'"
+            "encryption needs the pyrage package: pip install 'backup-guard[encryption]'"
         ) from exc
     return pyrage
 

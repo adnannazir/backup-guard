@@ -67,7 +67,7 @@ def connect(cfg: RemoteConfig):
         from botocore.config import Config as BotoConfig
     except ImportError as exc:
         raise RemoteError(
-            "S3 storage needs the boto3 package: pip install 'pgbackup-guard[s3]'"
+            "S3 storage needs the boto3 package: pip install 'backup-guard[s3]'"
         ) from exc
     keys: dict[str, str] = {}
     for argument, name in (

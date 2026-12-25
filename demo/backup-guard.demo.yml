@@ -8,7 +8,7 @@ source:
   databases: [shop, analytics]
 
 backup:
-  storage: /var/lib/pgguard/backups
+  storage: /var/lib/backup-guard/backups
   min_free_space_gb: 0.5
 
 retention:
@@ -49,13 +49,13 @@ alerts:
   email:
     smtp_host: mailpit
     smtp_port: 1025
-    sender: pgguard@demo.local
+    sender: backup-guard@demo.local
     to: [dba@demo.local]
   stale_after_hours: 1
 
 schedule:
   backup_every: 2m
-  report_path: /var/lib/pgguard/report/index.html
+  report_path: /var/lib/backup-guard/report/index.html
 
 metrics:
   listen: 0.0.0.0:9748
