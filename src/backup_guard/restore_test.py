@@ -4,9 +4,9 @@ For every database in the run:
 
 1. Check the dump against its checksum.
 2. Create an empty database on the scratch server (never the server being backed up).
-3. pg_restore the dump into it and time how long it takes.
+3. Load the dump into it and time how long it takes.
 4. Check that every table came back, that row counts match what the source had at backup
-   time, that indexes, constraints, views and functions are there, and run any SQL checks
+   time, that indexes, constraints, views and stored code are there, and run any SQL checks
    from the config.
 5. Drop the scratch database (kept on failure if keep_on_failure is set).
 """
@@ -17,29 +17,17 @@ import hashlib
 import logging
 import re
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-import psycopg
-from psycopg import sql
-
 from .config import Config, RestoreTestConfig, SqlCheck
 from .durations import parse_duration
+from .engine import Engine, Row, engine_for
 from .manifest import Run, iso, save_state, utcnow
-from .pgtools import (
-    Endpoint,
-    PgToolError,
-    count_rows,
-    lift_limits,
-    list_tables,
-    object_counts,
-    run_tool,
-    server_identity,
-    server_info,
-    source_endpoint,
-    target_endpoint,
-)
 from .secrets import mask
+from .tools import ToolError
 from .verify import file_problem
 
 log = logging.getLogger(__name__)
@@ -63,50 +51,22 @@ def _check(name: str, ok: bool, detail: str = "") -> dict[str, Any]:
     return {"name": name, "ok": ok, "detail": detail}
 
 
-def _drop(target: Endpoint, dbname: str) -> None:
-    with target.connect() as conn:
-        conn.execute(
-            sql.SQL("drop database if exists {} with (force)").format(sql.Identifier(dbname))
-        )
+def missing_tables(entry: dict[str, Any], restored: set[str]) -> str:
+    """'' when every table is back."""
+    missing = sorted(set(entry.get("table_rows", {})) - restored)
+    if not missing:
+        return ""
+    listed = ", ".join(missing[:MAX_LISTED]) + (" ..." if len(missing) > MAX_LISTED else "")
+    return f"{len(missing)} missing: {listed}"
 
 
-def create_database(server: Endpoint, name: str, settings: dict[str, str]) -> str:
-    """Create an empty database with the encoding and locale of the original.
-
-    Returns a note when the original locale is not available here, "" otherwise.
-    """
-    base = sql.SQL("create database {} template template0").format(sql.Identifier(name))
-    if not settings:
-        attempts = [(base, "")]
-    else:
-        encoding = sql.SQL(" encoding {}").format(settings["encoding"])
-        same = base + encoding
-        for option in ("collate", "ctype"):
-            if settings.get(option):
-                same += sql.SQL(f" lc_{option} {{}}").format(settings[option])
-        provider = settings.get("provider", "libc")
-        if provider != "libc" and settings.get("locale"):
-            same += sql.SQL(f" locale_provider {provider} {provider}_locale {{}}").format(
-                settings["locale"]
-            )
-        plain = base + encoding + sql.SQL(" lc_collate 'C' lc_ctype 'C'")
-        note = f"locale {settings.get('locale') or settings.get('collate')} not available here"
-        attempts = [(same, ""), (plain, note)]
-    with server.connect() as conn:
-        for number, (statement, note) in enumerate(attempts, 1):
-            try:
-                conn.execute(statement)
-                return note
-            except psycopg.errors.DuplicateDatabase:
-                raise
-            except psycopg.Error:
-                if number == len(attempts):
-                    raise
-    return ""
-
-
-def _row_checks(
-    restored: Endpoint, entry: dict[str, Any], restored_tables: set[str], rt: RestoreTestConfig
+def row_check(
+    engine: Engine,
+    server: Any,
+    name: str,
+    entry: dict[str, Any],
+    restored_tables: set[str],
+    rt: RestoreTestConfig,
 ) -> dict[str, Any]:
     """Compare restored row counts with the source.
 
@@ -117,13 +77,12 @@ def _row_checks(
     exact_tables = set(entry.get("exact_counts", []))
     off: list[str] = []
     exact_ok = estimated = skipped = 0
-    with restored.connect() as conn:
-        lift_limits(conn)
+    with engine.row_counter(server, name) as count_rows:
         for table, expected in sorted(source_rows.items()):
             if table not in restored_tables:
                 continue  # reported by the table check
             if table in exact_tables:
-                actual = count_rows(conn, table)
+                actual = count_rows(table)
                 if actual != expected:
                     off.append(f"{table}: {actual} rows, backup had exactly {expected}")
                 else:
@@ -132,7 +91,7 @@ def _row_checks(
             if expected < rt.row_count_min_rows or expected > rt.exact_count_max_rows:
                 skipped += 1
                 continue
-            actual = count_rows(conn, table)
+            actual = count_rows(table)
             estimated += 1
             allowed = max(expected * rt.row_count_tolerance, 1)
             if abs(actual - expected) > allowed:
@@ -146,30 +105,31 @@ def _row_checks(
     return _check("row counts", True, detail)
 
 
-def _object_check(restored: Endpoint, entry: dict[str, Any]) -> dict[str, Any] | None:
+def object_check(
+    engine: Engine, server: Any, name: str, entry: dict[str, Any], left_out: dict[str, int]
+) -> dict[str, Any] | None:
     expected: dict[str, int] | None = entry.get("objects")
-    if expected is None:  # a 0.1 backup, or pg_dump_args left something out on purpose
+    if expected is None:  # a 0.1 backup, or the dump arguments left something out on purpose
         return None
-    with restored.connect() as conn:
-        actual = object_counts(conn)
+    actual = engine.objects(server, name)
     off = [
         f"{actual.get(k, 0)} {k} instead of {n}"
         for k, n in expected.items()
-        if n != actual.get(k, 0)
+        if n != actual.get(k, 0) + left_out.get(k, 0)
     ]
     if off:
-        return _check("indexes, constraints, code", False, "; ".join(off))
-    return _check("indexes, constraints, code", True, f"{sum(expected.values())} objects")
+        return _check(engine.object_label, False, "; ".join(off))
+    total = sum(expected.values()) - sum(left_out.values())
+    return _check(engine.object_label, True, f"{total} objects")
 
 
 def run_sql_checks(
-    restored: Endpoint, database: str, checks: list[SqlCheck]
+    fetch_one: Callable[[str], Row | None], database: str, checks: list[SqlCheck]
 ) -> list[dict[str, Any]]:
     results = []
     for chk in (c for c in checks if c.database == database):
         try:
-            with restored.connect() as conn:
-                row = conn.execute(chk.sql).fetchone()
+            row = fetch_one(chk.sql)
             ok = bool(row and row[0])
             results.append(
                 _check(chk.name, ok, "" if ok else f"returned {row[0] if row else 'no rows'!r}")
@@ -179,35 +139,8 @@ def run_sql_checks(
     return results
 
 
-# pg_restore 17 and newer sets this parameter on every server, and older ones refuse it.
-_HARMLESS = 'unrecognized configuration parameter "transaction_timeout"'
-
-
-def _only_harmless(stderr: str) -> bool:
-    """True when that setting is all that pg_restore complained about."""
-    errors = [line for line in stderr.splitlines() if line.startswith("pg_restore: error:")]
-    # Parallel workers print the error as well, but only the first process counts it.
-    counted = re.search(r"errors ignored on restore: (\d+)", stderr)
-    return (
-        bool(counted and errors)
-        and all(_HARMLESS in line for line in errors)
-        and int(counted[1]) <= len(errors)
-    )
-
-
-def restore_dump(
-    path: str, into: Endpoint, timeout: float | None, options: tuple[str, ...] = ()
-) -> None:
-    try:
-        run_tool(["pg_restore", *options, "-d", into.conninfo, path], into, timeout=timeout)
-    except PgToolError as exc:
-        if not _only_harmless(exc.stderr):
-            raise
-        log.info("  pg_restore is newer than the server; ignored its transaction_timeout setting")
-
-
 def restore_database(
-    entry: dict[str, Any], run: Run, target: Endpoint, rt: RestoreTestConfig
+    engine: Engine, entry: dict[str, Any], run: Run, target: Any, rt: RestoreTestConfig
 ) -> dict[str, Any]:
     database = entry["database"]
     result: dict[str, Any] = {"database": database, "ok": False, "checks": []}
@@ -219,37 +152,39 @@ def restore_database(
         return result
 
     scratch = scratch_name(database, run.run_id)
-    restored = target.for_db(scratch)
     t0 = time.monotonic()
-    _drop(target, scratch)
+    engine.drop_database(target, scratch)
     try:
-        note = create_database(target, scratch, entry.get("settings") or {})
+        note = engine.create_database(target, scratch, entry.get("settings") or {})
+        left_out: dict[str, int] = {}
         try:
-            restore_dump(
-                str(run.path / entry["name"]),
-                restored,
-                parse_duration(rt.timeout).total_seconds(),
-                ("--no-owner", "--no-acl"),
+            loaded = engine.load(
+                target,
+                scratch,
+                run.path / entry["name"],
+                entry,
+                timeout=parse_duration(rt.timeout).total_seconds(),
+                keep_owners=False,
+                scratch=True,
             )
-            checks.append(_check("pg_restore", True, "no errors" + (f"; {note}" if note else "")))
-        except PgToolError as exc:
-            checks.append(_check("pg_restore", False, str(exc)[-600:]))
+            left_out = loaded.left_out
+            notes = "; ".join(n for n in ("no errors", note, loaded.note) if n)
+            checks.append(_check(engine.load_tool, True, notes))
+        except ToolError as exc:
+            checks.append(_check(engine.load_tool, False, str(exc)[-600:]))
         result["restore_s"] = round(time.monotonic() - t0, 1)
 
-        source_rows: dict[str, int] = entry.get("table_rows", {})
-        with restored.connect() as conn:
-            tables = {t.name for t in list_tables(conn)}
-        missing = sorted(set(source_rows) - tables)
-        if missing:
-            listed = ", ".join(missing[:MAX_LISTED]) + (" ..." if len(missing) > MAX_LISTED else "")
-            checks.append(_check("tables", False, f"{len(missing)} missing: {listed}"))
-        else:
-            checks.append(_check("tables", True, f"all {len(source_rows)} came back"))
+        tables = engine.tables(target, scratch)
+        missing = missing_tables(entry, tables)
+        count = len(entry.get("table_rows", {}))
+        checks.append(_check("tables", not missing, missing or f"all {count} came back"))
 
-        checks.append(_row_checks(restored, entry, tables, rt))
-        if (objects := _object_check(restored, entry)) is not None:
+        checks.append(row_check(engine, target, scratch, entry, tables, rt))
+        if (objects := object_check(engine, target, scratch, entry, left_out)) is not None:
             checks.append(objects)
-        checks.extend(run_sql_checks(restored, database, rt.checks))
+        checks.extend(
+            run_sql_checks(partial(engine.fetch_one, target, scratch), database, rt.checks)
+        )
         result["ok"] = all(c["ok"] for c in checks)
     except Exception as exc:
         checks.append(_check("restore", False, mask(str(exc)).strip()))
@@ -257,7 +192,7 @@ def restore_database(
         # The copy holds real data, so it goes even when something unexpected happened.
         if result["ok"] or not rt.keep_on_failure:
             try:
-                _drop(target, scratch)
+                engine.drop_database(target, scratch)
             except Exception as exc:
                 result["ok"] = False
                 checks.append(_check("clean-up", False, f"{scratch}: {mask(str(exc)).strip()}"))
@@ -268,24 +203,28 @@ def restore_database(
     return result
 
 
-def scratch_server(cfg: Config) -> Endpoint:
+def scratch_server(cfg: Config, engine: Engine | None = None) -> Any:
     """The endpoint for restore tests, after making sure it is not the source server."""
     rt = cfg.restore_test
     if rt is None:
         raise RestoreTestError("restore_test is not configured")
-    target = target_endpoint(rt.target, rt.password_env)
+    engine = engine or engine_for(cfg.source.engine)
+    target = engine.target(rt.target, rt.password_env)
     try:
-        major, _ = server_info(target)
-        identity = server_identity(target)
+        version, text = engine.version(target)
+        identity = engine.identity(target)
     except Exception as exc:
         raise RestoreTestError(
             f"cannot connect to scratch server {target.describe()}: {mask(str(exc)).strip()}"
         ) from exc
-    if major < 13:
-        raise RestoreTestError(f"the scratch server is PostgreSQL {major}; 13 or newer is needed")
+    if version < engine.oldest_scratch:
+        oldest = ".".join(map(str, engine.oldest_scratch))
+        raise RestoreTestError(
+            f"the scratch server is {engine.title} {text}; {oldest} or newer is needed"
+        )
     if not rt.allow_same_server:
         try:
-            same = server_identity(source_endpoint(cfg.source)) == identity
+            same = engine.same_server(engine.identity(engine.source(cfg.source)), identity)
         except Exception:  # the source is down: this backup is needed now, so still test it
             log.warning("cannot reach the source to compare it with the scratch server")
             same = False
@@ -307,14 +246,19 @@ def log_checks(databases: list[dict[str, Any]]) -> None:
 
 def run_restore_test(cfg: Config, run: Run) -> dict[str, Any]:
     rt = cfg.restore_test
-    target = scratch_server(cfg)
+    engine = engine_for(run.data.get("engine"))
+    if engine.name != cfg.source.engine:
+        raise RestoreTestError(
+            f"backup {run.run_id} is from {engine.title}, but source.engine is {cfg.source.engine}"
+        )
+    target = scratch_server(cfg, engine)
     dumps = [f for f in run.files if f.get("kind") == "dump"]
     if not dumps:
         raise RestoreTestError(f"run {run.run_id} has no database dumps")
 
     started = utcnow()
     log.info("restore test of %s on %s", run.run_id, target.describe())
-    databases = [restore_database(entry, run, target, rt) for entry in dumps]
+    databases = [restore_database(engine, entry, run, target, rt) for entry in dumps]
     # A check for a database that is not in the backup must not pass by being skipped.
     for name in sorted({c.database for c in rt.checks} - {e["database"] for e in dumps}):
         databases.append(

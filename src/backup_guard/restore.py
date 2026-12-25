@@ -5,15 +5,15 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-
-import psycopg
+from typing import Any
 
 from .config import RestoreTestConfig
+from .engine import DatabaseExists, engine_for
 from .manifest import Run, is_good
-from .pgtools import Endpoint, PgToolError, find_tool, list_tables, run_tool
+from .pgtools import Endpoint
 from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
-from .restore_test import _object_check, _row_checks, create_database, restore_dump
-from .secrets import mask
+from .restore_test import missing_tables, object_check, row_check
+from .tools import ToolError, find_tool, run_tool
 from .verify import file_problem
 
 log = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ def _refuse_bad(run: Run, force: bool) -> None:
 def restore_logical(
     run: Run,
     database: str,
-    server: Endpoint,
+    server: Any,
     new_name: str,
     *,
     jobs: int = 1,
@@ -42,7 +42,10 @@ def restore_logical(
     force: bool = False,
 ) -> list[str]:
     """Restore one database under a new name. Returns what was checked, for the user."""
+    engine = engine_for(run.data.get("engine"))
     _refuse_bad(run, force)
+    if jobs > 1 and not engine.parallel_restore:
+        raise RestoreError(f"--jobs works for PostgreSQL only; this is a {engine.title} backup")
     dumps = {f["database"]: f for f in run.files if f.get("kind") == "dump"}
     if database not in dumps:
         raise RestoreError(
@@ -53,35 +56,31 @@ def restore_logical(
         raise RestoreError(f"{problem}; use --force to try anyway")
 
     try:
-        note = create_database(server, new_name, entry.get("settings") or {})
-    except psycopg.errors.DuplicateDatabase:
+        note = engine.create_database(server, new_name, entry.get("settings") or {})
+    except DatabaseExists:
         raise RestoreError(
             f"database {new_name} already exists on {server.describe()}; choose another name "
             "with --as (nothing was changed)"
         ) from None
-    except psycopg.Error as exc:
-        raise RestoreError(f"cannot create {new_name}: {mask(str(exc)).strip()}") from exc
-    lines = [f"created database {new_name}" + (f" ({note}, using C)" if note else "")]
+    lines = [f"created database {new_name}" + (f" ({note})" if note else "")]
 
-    restored = server.for_db(new_name)
-    options = [f"--jobs={jobs}"]
-    if not keep_owners:
-        options += ["--no-owner", "--no-acl"]
     try:
-        restore_dump(str(run.path / entry["name"]), restored, None, tuple(options))
-    except PgToolError as exc:
+        path = run.path / entry["name"]
+        engine.load(server, new_name, path, entry, jobs=jobs, keep_owners=keep_owners)
+    except ToolError as exc:
         raise RestoreError(
-            f"{exc}\n{new_name} was left as it is, so you can look at it. Missing roles are the "
-            "usual reason: run globals.sql first, or use --no-owner"
+            f"{exc}\n{new_name} was left as it is, so you can look at it. {engine.restore_hint}"
         ) from exc
 
-    with restored.connect() as conn:
-        tables = {t.name for t in list_tables(conn)}
-        conn.execute("analyze")
-    if missing := sorted(set(entry.get("table_rows", {})) - tables):
-        raise RestoreError(f"{len(missing)} table(s) did not come back: {', '.join(missing[:5])}")
-    rules = RestoreTestConfig(target="host=unused")
-    checks = [_row_checks(restored, entry, tables, rules), _object_check(restored, entry)]
+    tables = engine.tables(server, new_name)
+    engine.analyze(server, new_name)
+    if missing := missing_tables(entry, tables):
+        raise RestoreError(f"not every table came back, {missing}")
+    rules = RestoreTestConfig(target="unused")
+    checks = [
+        row_check(engine, server, new_name, entry, tables, rules),
+        object_check(engine, server, new_name, entry, {}),
+    ]
     for check in (c for c in checks if c):
         if not check["ok"]:
             raise RestoreError(f"{check['name']}: {check['detail']}")
@@ -107,12 +106,12 @@ def restore_cluster(
         lines = [f"unpacked {files} files, all matching backup_manifest"]
         try:
             find_tool("pg_verifybackup")
-        except PgToolError:
+        except ToolError:
             lines.append("pg_verifybackup is not on PATH, so the WAL was not parsed")
         else:
             run_tool(["pg_verifybackup", str(data_dir)], Endpoint(conninfo=""))
             lines.append("pg_verifybackup: files and WAL are good")
         point_tablespaces(data_dir, tablespaces)
-    except (ArchiveError, PgToolError, OSError) as exc:
+    except (ArchiveError, ToolError, OSError) as exc:
         raise RestoreError(f"{exc}\n{data_dir} is not usable; empty it before you retry") from exc
     return lines

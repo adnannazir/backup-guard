@@ -37,15 +37,9 @@ from .backup import (
 from .config import Config
 from .durations import parse_duration
 from .manifest import Run
-from .pgtools import (
-    PgToolError,
-    list_databases,
-    run_tool,
-    server_info,
-    source_endpoint,
-    tool_major_version,
-)
+from .pgtools import list_databases, server_info, source_endpoint, tool_major_version
 from .secrets import mask
+from .tools import ToolError, run_tool
 
 log = logging.getLogger(__name__)
 
@@ -127,7 +121,7 @@ def run_physical_backup(cfg: Config) -> Run:
             manifest = read_backup_manifest(run.path / MANIFEST_FILE)
             run.data["cluster_files"] = len(manifest)
             run.data["cluster_bytes"] = sum(size for size, _ in manifest.values())
-        except (PgToolError, ArchiveError) as exc:
+        except (ToolError, ArchiveError) as exc:
             log.error("  %s", exc)
             run.data["errors"].append(str(exc))
         finish_run(run)

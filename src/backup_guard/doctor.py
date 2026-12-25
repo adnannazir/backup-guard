@@ -1,0 +1,102 @@
+"""The checks behind `backup-guard doctor`."""
+
+from __future__ import annotations
+
+import os
+
+from .backup import BackupError, check_free_space, prepare_storage
+from .config import Config, ConfigError
+from .crypto import CryptoError, is_exposed, load_identities, parse_recipients
+from .engine import Finding, engine_for
+from .remote import RemoteError, RemoteStore
+from .restore_test import scratch_server
+from .secrets import mask
+
+
+def _tools(cfg: Config) -> list[Finding]:
+    return engine_for(cfg.source.engine).tool_findings(cfg)
+
+
+def _source(cfg: Config) -> list[Finding]:
+    return engine_for(cfg.source.engine).source_findings(cfg)
+
+
+def _storage(cfg: Config) -> list[Finding]:
+    storage = cfg.backup.storage
+    try:
+        prepare_storage(cfg)
+        free = check_free_space(storage, cfg.backup.min_free_space_gb)
+        if not os.access(storage, os.W_OK | os.X_OK):
+            return [(False, f"storage {storage} is not writable for this user")]
+    except (BackupError, OSError) as exc:
+        return [(False, f"storage: {exc}")]
+    found: list[Finding] = [(True, f"storage {storage} writable, {free:.1f} GB free")]
+    if storage.stat().st_mode & 0o077:
+        found.append((False, f"other users can look into {storage}; run: chmod 700 {storage}"))
+    return found
+
+
+def _scratch(cfg: Config) -> list[Finding]:
+    if not cfg.logical:
+        return []
+    if not cfg.restore_test or not cfg.restore_test.enabled:
+        return [(True, "restore tests are off (consider turning them on)")]
+    engine = engine_for(cfg.source.engine)
+    try:
+        target = scratch_server(cfg, engine)
+        version, text = engine.version(target)
+        source = engine.source(cfg.source)
+        source_version, source_text = engine.version(source)
+        found: list[Finding] = [
+            (True, f"scratch server {target.describe()} is {engine.title} {text}")
+        ]
+        if version < source_version:
+            older = f"the scratch server ({text}) is older than the source ({source_text})"
+            found.append((False, f"{older}; restores may fail"))
+        return found + engine.scratch_findings(source, target)
+    except Exception as exc:
+        return [(False, mask(str(exc)).strip())]
+
+
+def _remote(cfg: Config) -> list[Finding]:
+    if not cfg.remote:
+        return [(True, "no off-site copy (consider configuring remote)")]
+    found: list[Finding] = []
+    try:
+        store = RemoteStore(cfg)
+        count = len(store.list().runs)
+        found.append((True, f"off-site storage {store.describe()}: {count} backup(s)"))
+    except RemoteError as exc:
+        found.append((False, f"off-site storage: {exc}"))
+    enc = cfg.remote.encryption
+    if not enc:
+        found.append((True, "off-site copies are NOT encrypted (consider remote.encryption)"))
+        return found
+    try:
+        keys = parse_recipients(enc.all_recipients())
+        found.append((True, f"off-site copies are encrypted for {len(keys)} key(s)"))
+        if enc.identity_file:
+            load_identities(enc.identity_file)
+            if is_exposed(enc.identity_file):
+                found.append((False, f"other users can read the secret key {enc.identity_file}"))
+    except (CryptoError, ConfigError) as exc:
+        found.append((False, f"encryption: {exc}"))
+    if cfg.remote.restore_test_every and not enc.identity_file:
+        found.append((False, "remote.restore_test_every needs remote.encryption.identity_file"))
+    return found
+
+
+def examine(cfg: Config) -> list[Finding]:
+    found: list[Finding] = []
+    for name, look in (
+        ("tools", _tools),
+        ("source", _source),
+        ("storage", _storage),
+        ("scratch server", _scratch),
+        ("off-site", _remote),
+    ):
+        try:
+            found += look(cfg)
+        except Exception as exc:
+            found.append((False, mask(f"{name}: {exc}").strip()))
+    return found

@@ -17,8 +17,9 @@ from backup_guard.backup import run_backup
 from backup_guard.cli import main
 from backup_guard.config import Config
 from backup_guard.manifest import list_runs
-from backup_guard.pgtools import Endpoint, run_tool
+from backup_guard.pgtools import Endpoint
 from backup_guard.restore_test import RestoreTestError, run_restore_test
+from backup_guard.tools import run_tool
 from backup_guard.verify import verify_run
 
 from .clusters import PASSWORD
@@ -115,7 +116,7 @@ def test_no_password_in_any_command_line(tmp_path, source, scratch, shop, monkey
         seen.append(" ".join(map(str, cmd)))
         return real(cmd, **kwargs)
 
-    monkeypatch.setattr("backup_guard.pgtools.subprocess.run", spy)
+    monkeypatch.setattr("backup_guard.tools.subprocess.run", spy)
     cfg = make_config(tmp_path, source, scratch)
     assert run_restore_test(cfg, run_backup(cfg))["ok"]
     assert any("pg_restore" in line for line in seen)
@@ -217,7 +218,7 @@ def test_copy_is_dropped_even_when_the_test_breaks(tmp_path, source, scratch, sh
     def broken(*_args):
         raise RuntimeError("surprise")
 
-    monkeypatch.setattr("backup_guard.restore_test._row_checks", broken)
+    monkeypatch.setattr("backup_guard.restore_test.row_check", broken)
     result = run_restore_test(cfg, run)
     assert not result["ok"] and "surprise" in checks_of(result)["restore"]["detail"]
     assert scratch.databases() == before
@@ -235,7 +236,7 @@ def test_excluded_tables_are_not_missed(tmp_path, source, scratch, shop):
 def test_a_table_that_pg_dump_leaves_out_fails_the_backup(
     tmp_path, source, scratch, shop, monkeypatch
 ):
-    monkeypatch.setattr("backup_guard.backup.archive_table_names", lambda toc: {"public notes"})
+    monkeypatch.setattr("backup_guard.postgres.archive_table_names", lambda toc: {"public notes"})
     run = run_backup(make_config(tmp_path, source, scratch))
     assert run.status == "failed"
     assert "left out 1 table(s): sales." in run.data["errors"][0]
@@ -349,9 +350,9 @@ def test_a_locked_table_gives_a_clear_error(tmp_path, source, scratch, shop):
 
 
 def test_hanging_tool_is_stopped(tmp_path):
-    from backup_guard.pgtools import PgToolError
+    from backup_guard.tools import ToolError
 
-    with pytest.raises(PgToolError, match="stopped after 0.2 seconds"):
+    with pytest.raises(ToolError, match="stopped after 0.2 seconds"):
         run_tool([sys.executable, "-c", "import time; time.sleep(60)"], Endpoint(""), timeout=0.2)
 
 

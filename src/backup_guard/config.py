@@ -1,7 +1,7 @@
 """Configuration: one YAML file, checked by pydantic.
 
 Secrets never live in the file. Passwords come from the environment
-(PGPASSWORD, a variable you name, or ~/.pgpass). Any value may use
+(a variable you name, or the ones the client programs use). Any value may use
 ${VAR} or ${VAR:-default} to read from the environment.
 """
 
@@ -55,19 +55,55 @@ def _check_duration(value: str | None) -> str | None:
 Duration = Annotated[str, AfterValidator(_check_duration)]
 
 
+# Options of mysqldump that leave the backup complete and readable. A list of what is allowed,
+# because the programs of MySQL and MariaDB have many options that quietly change what is saved.
+_MYSQLDUMP_ARGS = (
+    "--ignore-table --ignore-table-data --ignore-views --skip-routines --skip-events "
+    "--skip-triggers --max-allowed-packet --net-buffer-length --skip-extended-insert "
+    "--complete-insert --order-by-primary --order-by-size --column-statistics "
+    "--compression-algorithms --zstd-compression-level --compress --dump-history "
+    "--skip-generated-invisible-primary-key --default-auth --plugin-dir --enable-cleartext-plugin"
+).split()
+
+_DEFAULTS = {
+    "postgresql": {"port": 5432, "user": "postgres"},
+    "mysql": {"port": 3306, "user": "root"},
+    "mariadb": {"port": 3306, "user": "root"},
+}
+
+
 class SourceConfig(_Strict):
+    engine: Literal["postgresql", "mysql", "mariadb"] = "postgresql"
     host: str = "localhost"
-    port: int = 5432
-    user: str = "postgres"
+    port: int = Field(default=5432, description="Default 3306 for MySQL and MariaDB.")
+    user: str = Field(default="postgres", description="Default root for MySQL and MariaDB.")
     password_env: str | None = Field(
         default=None,
-        description="Name of an environment variable holding the password. "
-        "If unset, libpq falls back to PGPASSWORD or ~/.pgpass.",
+        description="Name of an environment variable holding the password. If unset, PGPASSWORD "
+        "or ~/.pgpass is used for PostgreSQL, and MYSQL_PWD for MySQL and MariaDB.",
     )
     sslmode: str | None = None
+    ssl_ca: Path | None = Field(
+        default=None, description="Certificate file to check the server's certificate with."
+    )
     maintenance_db: str = "postgres"
     databases: list[str] | Literal["all"] = "all"
     exclude: list[str] = Field(default_factory=lambda: ["template0", "template1"])
+
+    @model_validator(mode="before")
+    @classmethod
+    def _defaults_of_the_engine(cls, data: object) -> object:
+        if isinstance(data, dict):
+            return {**_DEFAULTS.get(str(data.get("engine")), {}), **data}
+        return data
+
+    @field_validator("sslmode")
+    @classmethod
+    def _known_sslmode(cls, value: str | None) -> str | None:
+        known = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+        if value is not None and value not in known:
+            raise ValueError(f"use one of {', '.join(known)}")
+        return value
 
     @property
     def key(self) -> str:
@@ -102,6 +138,11 @@ class BackupConfig(_Strict):
         "same snapshot pg_dump uses, so restore tests can compare exact numbers. 0 turns it off.",
     )
     pg_dump_args: list[str] = Field(default_factory=list)
+    mysqldump_args: list[str] = Field(default_factory=list)
+    block_ddl: bool = Field(
+        default=False,
+        description="MySQL and MariaDB: make schema changes wait while a database is dumped.",
+    )
 
     @field_validator("compress")
     @classmethod
@@ -123,6 +164,18 @@ class BackupConfig(_Strict):
                 refused = name.startswith(_REFUSED_DUMP_SHORT)
             if refused:
                 raise ValueError(f"{name} is not allowed: the backup would be incomplete or lost")
+        return value
+
+    @field_validator("mysqldump_args")
+    @classmethod
+    def _known_dump_args(cls, value: list[str]) -> list[str]:
+        for arg in value:
+            name = arg.split("=", 1)[0]
+            if name not in _MYSQLDUMP_ARGS:
+                raise ValueError(
+                    f"{name} is not allowed; these are, written in full and with '=' before "
+                    f"their value: {' '.join(_MYSQLDUMP_ARGS)}"
+                )
         return value
 
 
@@ -150,7 +203,7 @@ class SqlCheck(_Strict):
 class RestoreTestConfig(_Strict):
     enabled: bool = True
     target: str = Field(
-        description="libpq connection string of a scratch PostgreSQL server. "
+        description="Connection string of a scratch server, such as 'host=scratch-db user=root'. "
         "Restore-test databases are created and dropped there. Never point this at production."
     )
     password_env: str | None = None
@@ -362,6 +415,23 @@ class Config(_Strict):
     def _something_to_do(self) -> Config:
         if not self.logical and not self.physical:
             raise ValueError("logical is off and physical is not configured: nothing to back up")
+        return self
+
+    @model_validator(mode="after")
+    def _options_fit_the_engine(self) -> Config:
+        backup = self.backup
+        if self.source.engine == "postgresql":
+            if backup.mysqldump_args or backup.block_ddl:
+                raise ValueError(
+                    "backup.mysqldump_args and backup.block_ddl are for MySQL and MariaDB"
+                )
+            return self
+        if self.physical:
+            raise ValueError("physical backups work for PostgreSQL only")
+        if backup.pg_dump_args:
+            raise ValueError("backup.pg_dump_args is for PostgreSQL; use backup.mysqldump_args")
+        if not isinstance(backup.compress, int):
+            raise ValueError("backup.compress has to be 0 to 9 for MySQL and MariaDB")
         return self
 
     @property

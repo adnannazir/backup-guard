@@ -1,4 +1,4 @@
-"""Logical backups with pg_dump (custom format) and pg_dumpall --globals-only."""
+"""Logical backups: one dump for each database, and one file with the users and their rights."""
 
 from __future__ import annotations
 
@@ -6,11 +6,14 @@ import logging
 import os
 import shutil
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .config import Config
-from .durations import human_size, parse_duration
+from .durations import human_size
+from .engine import engine_for
 from .manifest import (
     PARTIAL_SUFFIX,
     SCHEMA_VERSION,
@@ -23,51 +26,24 @@ from .manifest import (
     sha256_file,
     utcnow,
 )
-from .pgtools import (
-    Endpoint,
-    PgToolError,
-    archive_table_names,
-    count_rows,
-    database_settings,
-    lift_limits,
-    list_databases,
-    list_tables,
-    object_counts,
-    run_tool,
-    server_info,
-    source_endpoint,
-    tool_major_version,
-)
 from .secrets import mask
+from .tools import ToolError
 
 log = logging.getLogger(__name__)
-
-# pg_dump options that leave something out on purpose, so a restore cannot match the source.
-_LEAVES_OUT_LONG = (
-    "--table --exclude --schema --extension --filter --no-unlogged --no-blobs --no-large-objects"
-).split()
-_LEAVES_OUT_SHORT = ("-t", "-T", "-n", "-N", "-e", "-B")
-
-
-def leaves_something_out(pg_dump_args: list[str]) -> bool:
-    return any(
-        arg.startswith(tuple(_LEAVES_OUT_LONG) if arg.startswith("--") else _LEAVES_OUT_SHORT)
-        for arg in pg_dump_args
-    )
 
 
 class BackupError(Exception):
     """The run could not start (no space, no connection, wrong client version)."""
 
 
-def dump_filenames(databases: list[str]) -> dict[str, str]:
+def dump_filenames(databases: list[str], suffix: str = ".dump") -> dict[str, str]:
     """A file name for every database. Names that would become the same get a number."""
     names: dict[str, str] = {}
     for db in databases:
         base = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in db)[:100] or "db"
-        name, number = f"{base}.dump", 2
+        name, number = f"{base}{suffix}", 2
         while name.lower() in (taken.lower() for taken in names.values()):
-            name, number = f"{base}~{number}.dump", number + 1
+            name, number = f"{base}~{number}{suffix}", number + 1
         names[db] = name
     return names
 
@@ -175,22 +151,20 @@ def run_backup(cfg: Config) -> Run:
     prepare_storage(cfg)
     check_free_space(cfg.backup.storage, cfg.backup.min_free_space_gb)
 
-    source = source_endpoint(cfg.source)
+    engine = engine_for(cfg.source.engine)
+    source = engine.source(cfg.source)
     try:
-        server_major, server_version = server_info(source)
+        version, version_text = engine.version(source)
     except Exception as exc:
         raise BackupError(f"cannot connect to {source.describe()}: {mask(str(exc))}") from exc
-    client_major = tool_major_version("pg_dump")
-    if client_major < server_major:
-        raise BackupError(
-            f"pg_dump {client_major} cannot back up a PostgreSQL {server_major} server; "
-            f"use client tools version {server_major} or newer"
-        )
-
-    if cfg.source.databases == "all":
-        databases = list_databases(source, cfg.source.exclude)
-    else:
-        databases = list(dict.fromkeys(cfg.source.databases))
+    try:
+        client = engine.check_client(version)
+        if cfg.source.databases == "all":
+            databases = engine.databases(source, cfg.source.exclude)
+        else:
+            databases = list(dict.fromkeys(cfg.source.databases))
+    except ToolError as exc:
+        raise BackupError(str(exc)) from exc
     if not databases:
         raise BackupError("no databases to back up")
 
@@ -198,19 +172,26 @@ def run_backup(cfg: Config) -> Run:
         cfg,
         "logical",
         {
+            "engine": engine.name,
             "source": source.describe(),
-            "server_version": server_version,
-            "client_version": client_major,
+            "server_version": version_text,
+            "client_version": client,
             "databases": databases,
         },
     )
     log.info("backup %s: %d database(s) from %s", run.run_id, len(databases), source.describe())
     try:
         if cfg.backup.include_globals:
-            _dump_globals(run, source, cfg)
-        names = dump_filenames(databases)
-        for db in databases:
-            _dump_database(run, source, db, names[db], cfg)
+            out = run.path / "globals.sql"
+            _write(run, out, "globals", None, lambda path: engine.dump_globals(source, path, cfg))
+        for db, filename in dump_filenames(databases, engine.dump_suffix(cfg)).items():
+            _write(
+                run,
+                run.path / filename,
+                "dump",
+                db,
+                lambda path, db=db: engine.dump_database(source, db, path, cfg),
+            )
         finish_run(run)
     except BaseException:
         abandon_run(run)
@@ -218,105 +199,23 @@ def run_backup(cfg: Config) -> Run:
     return run
 
 
-def _dump_globals(run: Run, source: Endpoint, cfg: Config) -> None:
-    out = run.path / "globals.sql"
+def _write(
+    run: Run,
+    out: Path,
+    kind: str,
+    database: str | None,
+    dump: Callable[[Path], dict[str, Any] | None],
+) -> None:
+    """Make one file of the run. What goes wrong is written down, and the others still get made."""
+    name = database or kind
     t0 = time.monotonic()
-    args = ["pg_dumpall", "--globals-only", "-d", source.conninfo, "-f", str(out)]
-    if not cfg.backup.include_role_passwords:
-        args.append("--no-role-passwords")  # lets a non-superuser back up roles
     try:
-        run_tool(args, source, timeout=parse_duration(cfg.backup.timeout).total_seconds())
-        record_file(run, out, "globals", None, time.monotonic() - t0)
-    except PgToolError as exc:
-        log.error("globals: %s", exc)
-        run.data["errors"].append(f"globals: {exc}")
-        out.unlink(missing_ok=True)
-        run.save()
-
-
-def _describe_source(conn, cfg: Config, snapshot: bool) -> dict:
-    """What a restore of this database must bring back."""
-    limit = cfg.backup.count_rows_max if snapshot else 0
-    tables = list_tables(conn)
-    rows: dict[str, int] = {}
-    exact: list[str] = []
-    for table in tables:
-        if limit > 0 and table.estimate <= limit:
-            rows[table.name] = count_rows(conn, table.name)
-            exact.append(table.name)
-        else:
-            rows[table.name] = table.estimate
-    info = {"tables": len(tables), "table_rows": rows, "exact_counts": exact}
-    if not leaves_something_out(cfg.backup.pg_dump_args):
-        info["objects"] = object_counts(conn)
-    info["settings"] = database_settings(conn)
-    info["_tables"] = tables
-    return info
-
-
-def _compare_with_archive(info: dict, out: Path, cfg: Config) -> None:
-    """Every table must be in the dump, unless the user's own pg_dump_args left it out."""
-    toc = run_tool(["pg_restore", "--list", str(out)], Endpoint(conninfo=""))
-    in_dump = archive_table_names(toc)
-    absent = [
-        t.name
-        for t in info.pop("_tables")
-        if " ".join(f"{t.schema} {t.table}".splitlines()) not in in_dump
-    ]
-    if not absent:
-        return
-    if "objects" in info:
-        listed = ", ".join(absent[:5]) + (" ..." if len(absent) > 5 else "")
-        raise PgToolError(f"pg_dump left out {len(absent)} table(s): {listed}")
-    log.info("  %d table(s) left out by pg_dump_args", len(absent))
-    info["excluded_tables"] = absent
-    for name in absent:
-        info["table_rows"].pop(name)
-    info["exact_counts"] = [n for n in info["exact_counts"] if n in info["table_rows"]]
-    info["tables"] = len(info["table_rows"])
-
-
-def _dump_database(run: Run, source: Endpoint, db: str, filename: str, cfg: Config) -> None:
-    target = source.for_db(db)
-    out = run.path / filename
-    t0 = time.monotonic()
-    lock_ms = int(parse_duration(cfg.backup.lock_timeout).total_seconds() * 1000)
-    args = [
-        "pg_dump",
-        "--format=custom",
-        f"--compress={cfg.backup.compress}",
-        f"--lock-wait-timeout={lock_ms}",
-        "-d",
-        target.conninfo,
-        "-f",
-        str(out),
-        *cfg.backup.pg_dump_args,
-    ]
-    try:
-        # Hold one read-only snapshot open: count rows in it, and have pg_dump use the
-        # same snapshot, so the counts describe exactly the data inside the dump.
-        conn = target.connect()
-        try:
-            lift_limits(conn)
-            conn.execute(f"set lock_timeout = {lock_ms}")
-            conn.execute("begin isolation level repeatable read, read only")
-            try:
-                snapshot = conn.execute("select pg_export_snapshot()").fetchone()[0]
-                args.append(f"--snapshot={snapshot}")
-            except Exception as exc:  # some managed services don't allow it
-                log.warning("  %s: cannot export snapshot (%s); row counts are estimates", db, exc)
-                conn.execute("rollback")
-                snapshot = None
-            info = _describe_source(conn, cfg, snapshot=bool(snapshot))
-            run_tool(args, target, timeout=parse_duration(cfg.backup.timeout).total_seconds())
-        finally:
-            conn.close()  # never raises, so losing this connection cannot spoil a good dump
-        _compare_with_archive(info, out, cfg)
-        record_file(run, out, "dump", db, time.monotonic() - t0, **info)
-        log.info("  %s: %s", db, out.name)
-    except Exception as exc:  # PgToolError, psycopg errors, disk full
+        info = dump(out) or {}
+        record_file(run, out, kind, database, time.monotonic() - t0, **info)
+        log.info("  %s: %s", name, out.name)
+    except Exception as exc:  # ToolError, errors of the database driver, disk full
         message = mask(str(exc)).strip()
-        log.error("  %s: %s", db, message)
-        run.data["errors"].append(f"{db}: {message}")
+        log.error("  %s: %s", name, message)
+        run.data["errors"].append(f"{name}: {message}")
         out.unlink(missing_ok=True)
         run.save()

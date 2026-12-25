@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import signal
 import sys
 import time
@@ -22,9 +21,9 @@ import click
 
 from . import __version__
 from .alerts import Event, channels, notify
-from .backup import BackupError, check_free_space, prepare_storage
+from .backup import BackupError
 from .config import Config, ConfigError, load_config
-from .crypto import CryptoError, generate_key, is_exposed, load_identities, parse_recipients
+from .crypto import CryptoError, generate_key
 from .cycle import (
     crashed,
     do_backup,
@@ -37,25 +36,19 @@ from .cycle import (
     locked,
     publish,
 )
+from .doctor import examine
 from .durations import human_size, parse_duration
+from .engine import Finding, engine_for
 from .lock import LockBusy
 from .manifest import Run, find_run, is_good, list_runs, utcnow
 from .metrics import render_metrics, serve
-from .pgtools import (
-    PgToolError,
-    server_info,
-    source_endpoint,
-    target_endpoint,
-    tool_major_version,
-)
-from .physical_test import check_can_run, find_bin_dir
 from .remote import RemoteError, RemoteStore
 from .report import render_text, write_report
 from .restore import RestoreError, restore_cluster, restore_logical
-from .restore_test import RestoreTestError, scratch_server
 from .retention import delete_run
 from .secrets import MaskFilter, mask
 from .status import check_health
+from .tools import ToolError
 from .verify import verify_run
 
 log = logging.getLogger("backup_guard")
@@ -386,12 +379,12 @@ def restore(
     chosen = _choose_run(ctx, run_id, folder, "logical")
     name = new_name or database
     try:
-        endpoint = target_endpoint(server, password_env)
+        endpoint = engine_for(chosen.data.get("engine")).target(server, password_env)
         click.echo(f"restoring {database} from {chosen.run_id} to {endpoint.describe()} as {name}")
         lines = restore_logical(
             chosen, database, endpoint, name, jobs=jobs, keep_owners=not no_owner, force=force
         )
-    except (RestoreError, PgToolError) as exc:
+    except (RestoreError, ToolError) as exc:
         _fail(str(exc))
     for line in lines:
         click.echo(f"✓ {line}")
@@ -629,136 +622,13 @@ def report(ctx: Ctx, output: Path | None, send: bool) -> None:
 # --------------------------------------------------------------------------- doctor
 
 
-Finding = tuple[bool, str]
-
-
-def _check_tools(cfg: Config) -> list[Finding]:
-    tools = ["pg_restore"]
-    if cfg.logical:
-        tools += ["pg_dump", "pg_dumpall"]
-    if cfg.physical:
-        tools += ["pg_basebackup"]
-    found: list[Finding] = []
-    for tool in tools:
-        if shutil.which(tool):
-            found.append((True, f"{tool} {tool_major_version(tool)} found"))
-        else:
-            found.append((False, f"{tool} not found on PATH"))
-    return found
-
-
-def _check_source(cfg: Config) -> list[Finding]:
-    source = source_endpoint(cfg.source)
-    try:
-        major, version = server_info(source)
-    except Exception as exc:
-        return [(False, f"cannot connect to source: {mask(str(exc)).strip()}")]
-    found: list[Finding] = [(True, f"source {source.describe()} is PostgreSQL {version}")]
-    if shutil.which("pg_dump") and tool_major_version("pg_dump") < major:
-        found.append((False, f"pg_dump is older than the server ({major}); backups will fail"))
-    with source.connect() as conn:
-        is_super, replicates, reads_all = conn.execute(
-            "select rolsuper, rolreplication, case when current_setting('server_version_num')::int"
-            " >= 140000 then pg_has_role(oid, 'pg_read_all_data', 'usage') else true end"
-            " from pg_roles where rolname = current_user"
-        ).fetchone()
-        senders = int(conn.execute("show max_wal_senders").fetchone()[0])
-    if cfg.logical and not (is_super or reads_all):
-        text = f"{cfg.source.user} is not a member of pg_read_all_data; it may not see every table"
-        found.append((False, text))
-    if cfg.physical:
-        if not (is_super or replicates):
-            found.append(
-                (False, f"physical backups need: ALTER ROLE {cfg.source.user} REPLICATION")
-            )
-        elif senders < 2:
-            found.append((False, "physical backups need max_wal_senders of 2 or more"))
-        else:
-            found.append((True, "the backup user may copy the whole cluster"))
-        if cfg.physical.restore_test.enabled:
-            try:
-                check_can_run()
-                where = find_bin_dir(major, cfg.physical.restore_test.bin_dir)
-                found.append((True, f"PostgreSQL {major} server programs for tests: {where}"))
-            except (RestoreTestError, PgToolError) as exc:
-                found.append((False, f"physical restore test: {exc}"))
-    return found
-
-
-def _check_storage(cfg: Config) -> list[Finding]:
-    storage = cfg.backup.storage
-    try:
-        prepare_storage(cfg)
-        free = check_free_space(storage, cfg.backup.min_free_space_gb)
-        if not os.access(storage, os.W_OK | os.X_OK):
-            return [(False, f"storage {storage} is not writable for this user")]
-    except (BackupError, OSError) as exc:
-        return [(False, f"storage: {exc}")]
-    found: list[Finding] = [(True, f"storage {storage} writable, {free:.1f} GB free")]
-    if storage.stat().st_mode & 0o077:
-        found.append((False, f"other users can look into {storage}; run: chmod 700 {storage}"))
-    return found
-
-
-def _check_scratch(cfg: Config) -> list[Finding]:
-    if not cfg.logical:
-        return []
-    if not cfg.restore_test or not cfg.restore_test.enabled:
-        return [(True, "restore tests are off (consider turning them on)")]
-    try:
-        target = scratch_server(cfg)
-        major, version = server_info(target)
-        source_major, _ = server_info(source_endpoint(cfg.source))
-    except Exception as exc:
-        return [(False, mask(str(exc)).strip())]
-    found: list[Finding] = [(True, f"scratch server {target.describe()} is PostgreSQL {version}")]
-    if major < source_major:
-        text = f"the scratch server ({major}) is older than the source ({source_major})"
-        found.append((False, f"{text}; restores may fail"))
-    return found
-
-
-def _check_remote(cfg: Config) -> list[Finding]:
-    if not cfg.remote:
-        return [(True, "no off-site copy (consider configuring remote)")]
-    found: list[Finding] = []
-    try:
-        store = RemoteStore(cfg)
-        count = len(store.list().runs)
-        found.append((True, f"off-site storage {store.describe()}: {count} backup(s)"))
-    except RemoteError as exc:
-        found.append((False, f"off-site storage: {exc}"))
-    enc = cfg.remote.encryption
-    if not enc:
-        found.append((True, "off-site copies are NOT encrypted (consider remote.encryption)"))
-        return found
-    try:
-        keys = parse_recipients(enc.all_recipients())
-        found.append((True, f"off-site copies are encrypted for {len(keys)} key(s)"))
-        if enc.identity_file:
-            load_identities(enc.identity_file)
-            if is_exposed(enc.identity_file):
-                found.append((False, f"other users can read the secret key {enc.identity_file}"))
-    except (CryptoError, ConfigError) as exc:
-        found.append((False, f"encryption: {exc}"))
-    if cfg.remote.restore_test_every and not enc.identity_file:
-        found.append((False, "remote.restore_test_every needs remote.encryption.identity_file"))
-    return found
-
-
 @main.command()
 @click.option("--send-test-alert", is_flag=True, help="Send a test message to every alert channel.")
 @pass_ctx
 def doctor(ctx: Ctx, send_test_alert: bool) -> None:
     """Check the config, connections, tools and disk before the first real run."""
     cfg = ctx.cfg
-    results: list[Finding] = [(True, f"config {ctx.config_path} is valid")]
-    for look in (_check_tools, _check_source, _check_storage, _check_scratch, _check_remote):
-        try:
-            results += look(cfg)
-        except Exception as exc:
-            results.append((False, mask(f"{look.__name__.strip('_')}: {exc}").strip()))
-
+    results: list[Finding] = [(True, f"config {ctx.config_path} is valid"), *examine(cfg)]
     names = channels(cfg.alerts)
     results.append((bool(names), f"alert channels: {', '.join(names) or 'none configured'}"))
     email = cfg.alerts.email

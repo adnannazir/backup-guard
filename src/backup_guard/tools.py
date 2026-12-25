@@ -1,0 +1,65 @@
+"""Running the client programs of a database server."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+from collections.abc import Sequence
+from typing import Protocol
+
+from .secrets import mask
+
+log = logging.getLogger(__name__)
+
+
+class Target(Protocol):
+    """Where a program connects to. It gets its password through the environment or a file."""
+
+    def env(self) -> dict[str, str]: ...
+
+
+class ToolError(Exception):
+    """A client tool exited with an error. `stderr` holds everything it printed."""
+
+    def __init__(self, message: str, stderr: str = "") -> None:
+        super().__init__(message)
+        self.stderr = stderr
+
+
+def find_tool(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        raise ToolError(f"{name} not found on PATH; install the client programs of the database")
+    return path
+
+
+def run_tool(
+    args: Sequence[str], endpoint: Target, stdout=None, timeout: float | None = None
+) -> str:
+    """Run a client tool. Returns stdout text when not redirected."""
+    tool = find_tool(args[0])
+    name = os.path.basename(args[0])
+    cmd = [tool, *args[1:]]
+    log.debug("running %s", mask(" ".join(cmd)))
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=endpoint.env(),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout if stdout is not None else subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"{name} was stopped after {timeout:g} seconds (timeout)") from None
+    err = mask(proc.stderr.decode(errors="replace").strip()) if proc.stderr else ""
+    if proc.returncode != 0:
+        raise ToolError(f"{name} failed (exit {proc.returncode}): {err[-2000:]}", err)
+    if err:  # it worked, but had something to say, for example about circular foreign keys
+        log.warning("%s: %s", name, err[-2000:])
+    if stdout is None and proc.stdout is not None:
+        return proc.stdout.decode(errors="replace")
+    return ""

@@ -20,7 +20,6 @@ from .durations import human_duration, human_size, parse_duration
 from .lock import StorageLock
 from .manifest import Run, find_run, is_good, list_runs, save_state, utcnow
 from .metrics import write_textfile
-from .pgtools import PgToolError
 from .physical import run_physical_backup
 from .physical_test import remove_leftovers as remove_old_copies
 from .physical_test import run_physical_test
@@ -38,6 +37,7 @@ from .status import (
     remote_test_due,
     restore_test_due,
 )
+from .tools import ToolError
 from .verify import runs_to_reverify, verify_run
 
 log = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ def do_backup(cfg: Config, kind: str = "logical") -> Event:
     try:
         run = take(cfg)
         result = verify_run(run)
-    except (BackupError, PgToolError) as exc:
+    except (BackupError, ToolError) as exc:
         return Event("backup", False, f"{name} could not start", [mask(str(exc))])
     except Exception as exc:
         return crashed("backup", exc)
@@ -135,7 +135,7 @@ def do_restore_test(cfg: Config, run_id: str | None = None, kind: str = "logical
     try:
         result = _test_run(cfg, run)
         save_result(cfg.backup.storage, run, result)
-    except (RestoreTestError, PgToolError) as exc:
+    except (RestoreTestError, ToolError) as exc:
         title = "restore test could not run"
         return Event("restore_test", False, title, [mask(str(exc))], run_id=run.run_id)
     except Exception as exc:
@@ -195,7 +195,7 @@ def do_remote_test(cfg: Config, kind: str, run_id: str | None = None) -> Event:
         finally:
             shutil.rmtree(temp, ignore_errors=True)
         save_state(storage, cfg.source.key, f"restore-test.offsite-{run.type}", result)
-    except (RemoteError, CryptoError, RestoreTestError, PgToolError) as exc:
+    except (RemoteError, CryptoError, RestoreTestError, ToolError) as exc:
         return Event("restore_test", False, "off-site restore test could not run", [mask(str(exc))])
     except Exception as exc:
         return crashed("restore_test", exc)

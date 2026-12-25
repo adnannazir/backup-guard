@@ -20,6 +20,7 @@ import shlex
 import shutil
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -28,10 +29,11 @@ from psycopg.conninfo import make_conninfo
 from .config import Config, PhysicalTestConfig
 from .durations import human_size, parse_duration
 from .manifest import Run, iso, utcnow
-from .pgtools import Endpoint, PgToolError, lift_limits, list_tables, run_tool, tool_major_version
+from .pgtools import Endpoint, lift_limits, list_tables, tool_major_version
 from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
 from .restore_test import RestoreTestError, _check, log_checks, run_sql_checks
 from .secrets import mask
+from .tools import ToolError, run_tool
 
 log = logging.getLogger(__name__)
 
@@ -128,9 +130,9 @@ class _TemporaryServer:
                 *("-t", seconds, "-l", str(self.log_file), "-o", options, "start"),
                 timeout=self.start_timeout + 60,
             )
-        except PgToolError as exc:
+        except ToolError as exc:
             self.__exit__(None, None, None)
-            raise PgToolError(f"the copy did not start: {self.last_words() or exc}") from exc
+            raise ToolError(f"the copy did not start: {self.last_words() or exc}") from exc
         return self
 
     def __exit__(self, *_exc) -> None:
@@ -140,7 +142,7 @@ class _TemporaryServer:
             try:
                 self._ctl("-m", mode, "-t", "300", "stop", timeout=330)
                 return
-            except PgToolError as exc:
+            except ToolError as exc:
                 log.warning("stopping the temporary server (%s): %s", mode, exc)
 
     def last_words(self) -> str:
@@ -191,6 +193,11 @@ def _find_superuser(socket_dir: Path, login: str) -> str:
     return row[0] if row else login
 
 
+def _fetch_one(database: Endpoint, sql: str):
+    with database.connect() as conn:
+        return conn.execute(sql).fetchone()
+
+
 def _endpoint(socket_dir: Path, user: str, dbname: str = "template1") -> Endpoint:
     info = make_conninfo(
         "", host=str(socket_dir), port=_PORT, user=user, dbname=dbname, sslmode="disable"
@@ -224,7 +231,7 @@ def _look_inside(
                     size = conn.execute("select pg_database_size(current_database())").fetchone()[0]
                 detail = f"{len(tables)} tables, {human_size(size)}"
                 checks.append(_check("opens", True, detail))
-                checks += run_sql_checks(where, name, rt.checks)
+                checks += run_sql_checks(partial(_fetch_one, where), name, rt.checks)
             except Exception as exc:
                 checks.append(_check("opens", False, mask(str(exc)).strip()))
         results.append({"database": name, "ok": all(c["ok"] for c in checks), "checks": checks})
@@ -281,7 +288,7 @@ def _test_copy(
             checks.append(_check("page checksums", True, "every page is good"))
         else:
             checks.append(_check("page checksums", True, "off on this server, not checked"))
-    except (ArchiveError, PgToolError, OSError) as exc:
+    except (ArchiveError, ToolError, OSError) as exc:
         checks.append(_check("restore", False, mask(str(exc)).strip()[-800:]))
     finally:
         shutil.rmtree(socket_dir, ignore_errors=True)

@@ -12,10 +12,11 @@ from backup_guard import secrets
 from backup_guard.alerts import Event, notify
 from backup_guard.config import AlertsConfig, Config, ConfigError, load_config
 from backup_guard.manifest import write_json_atomic
-from backup_guard.pgtools import PgToolError, run_tool, target_endpoint
+from backup_guard.pgtools import target_endpoint
 from backup_guard.report import render_html, write_report
 from backup_guard.secrets import mask
 from backup_guard.status import check_health
+from backup_guard.tools import ToolError, run_tool
 
 from .conftest import make_run
 
@@ -46,7 +47,7 @@ def test_named_password_variable_wins(monkeypatch):
 
 
 def test_bad_connection_string_does_not_leak():
-    with pytest.raises(PgToolError) as err:
+    with pytest.raises(ToolError) as err:
         target_endpoint("host=db password=hunter22 nonsense")
     assert "hunter22" not in str(err.value)
 
