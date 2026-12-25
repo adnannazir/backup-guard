@@ -11,7 +11,7 @@ import pytest
 from backup_guard import secrets
 from backup_guard.manifest import RUN_ID_FORMAT, Run
 
-from . import clusters
+from . import clusters, mysql_servers
 
 CONTENT = b"0123456789"
 
@@ -86,9 +86,12 @@ def _forget_secrets():
 
 
 def pytest_collection_modifyitems(items):
-    if reason := clusters.why_not():
+    for marker, reason in (
+        ("integration", clusters.why_not()),
+        ("mysql", mysql_servers.why_not()),
+    ):
         for item in items:
-            if "integration" in item.keywords:
+            if reason and marker in item.keywords:
                 item.add_marker(pytest.mark.skip(reason=reason))
 
 

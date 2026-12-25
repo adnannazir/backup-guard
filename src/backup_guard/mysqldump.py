@@ -1,0 +1,103 @@
+"""The text that mysqldump and mariadb-dump write: count what is in it, and adapt it.
+
+Both programs write one statement after the other. Line breaks inside values are escaped, so a
+line of data never holds half a string. That makes it cheap to count the rows while the dump
+passes by, for every table and whatever its size, and the counts are true for exactly this dump.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+
+_NAME = rb"`((?:[^`]|``)+)`"
+_CREATE_TABLE = re.compile(rb"CREATE TABLE " + _NAME)
+_INSERT = re.compile(
+    rb"INSERT INTO " + _NAME + rb" (?:\(`(?:[^`]|``)+`(?:, ?`(?:[^`]|``)+`)*\) )?VALUES"
+)
+_DEFINER = re.compile(rb"DEFINER=`(?:[^`]|``)*`(?:@`(?:[^`]|``)*`)?")
+# How the lines start that name the owner of a view, trigger, event, function or procedure.
+_HAS_DEFINER = (
+    b"/*!50013 DEFINER=",
+    b"/*!50003 CREATE*/ ",
+    b"/*!50106 CREATE*/ ",
+    b"CREATE DEFINER=",
+)
+_VIEW = re.compile(rb"/\*!50001 VIEW " + _NAME)
+
+
+def unquote(name: bytes) -> str:
+    return name.replace(b"``", b"`").decode()
+
+
+def count_rows(values: bytes) -> int:
+    """How many rows there are in (a piece of) a list such as (1,'x'),(2,'y')."""
+    if b"'" in values:
+        # Without escaped backslashes and quotes, every quote left starts or ends a string, so
+        # each second piece between quotes is outside of them.
+        values = values.replace(b"\\\\", b"").replace(b"\\'", b"")
+        values = b"'".join(values.split(b"'")[::2])
+    return values.count(b"),(") + values.lstrip().startswith(b"(")
+
+
+@dataclass
+class DumpScanner:
+    """Reads a dump line by line. Afterwards, `rows` has every table in it."""
+
+    rows: dict[str, int] = field(default_factory=dict)
+    complete: bool = False
+    _inserting: str | None = None
+    _in_code: bool = False
+
+    def feed(self, line: bytes) -> None:
+        if self._inserting is not None:  # MariaDB writes each row on a line of its own
+            self._add(self._inserting, line)
+        elif self._in_code:
+            self._in_code = not line.startswith(b"DELIMITER ;\n")
+        elif line.startswith(b"INSERT INTO"):
+            match = _INSERT.match(line)
+            if not match:
+                raise ValueError(f"cannot read this line of the dump: {line[:80]!r}")
+            self._add(unquote(match[1]), line[match.end() :])
+        elif match := _CREATE_TABLE.match(line):
+            self.rows.setdefault(unquote(match[1]), 0)
+        elif line.startswith(b"DELIMITER ;;"):
+            self._in_code = True
+        elif line.startswith(b"-- Dump completed"):
+            self.complete = True
+
+    def _add(self, table: str, values: bytes) -> None:
+        self.rows[table] = self.rows.get(table, 0) + count_rows(values)
+        self._inserting = None if values.endswith(b";\n") else table
+
+
+@dataclass
+class Rewriter:
+    """Changes a dump on its way into another database."""
+
+    old_name: str
+    new_name: str
+    drop_definers: bool = False
+    # Where the final definition of each view is, to understand the client's error messages.
+    views_at: dict[int, str] = field(default_factory=dict)
+
+    def lines(self, dump: Iterable[bytes]) -> Iterator[bytes]:
+        old, new = (
+            b"`" + name.encode().replace(b"`", b"``") + b"`."
+            for name in (self.old_name, self.new_name)
+        )
+        for number, line in enumerate(dump, 1):
+            if line.startswith((b"INSERT", b"(")):
+                yield line
+                continue
+            if match := _VIEW.match(line):
+                # The statement starts two lines earlier, which is what an error would name.
+                self.views_at.update(
+                    dict.fromkeys(range(number - 2, number + 1), unquote(match[1]))
+                )
+                # MariaDB writes the name of the database in front of every column.
+                line = line.replace(old, new)
+            elif self.drop_definers and line.startswith(_HAS_DEFINER):
+                line = _DEFINER.sub(b"", line, count=1)
+            yield line

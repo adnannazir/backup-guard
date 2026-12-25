@@ -9,6 +9,7 @@ from jinja2 import Environment, PackageLoader
 
 from . import __version__
 from .durations import human_duration, human_size
+from .engine import engine_for
 from .manifest import Run, from_iso, is_good, write_json_atomic
 from .status import Health, KindHealth
 
@@ -135,6 +136,7 @@ def render_html(health: Health, label: str = "") -> str:
         kinds=[(kind, _card(health, kind)) for kind in health.kinds.values()],
         label=label,
         version=__version__,
+        engine=engine_for(health.engine).title,
         generated=health.checked_at.strftime("%Y-%m-%d %H:%M UTC"),
         human_duration=human_duration,
     )

@@ -7,7 +7,6 @@ command line, so they don't show up in `ps` output or logs.
 from __future__ import annotations
 
 import logging
-import os
 import re
 import subprocess
 from collections.abc import Sequence
@@ -18,7 +17,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from .config import SourceConfig
 from .secrets import child_env, mask, register
-from .tools import ToolError, find_tool
+from .tools import ToolError, find_tool, password_from
 
 log = logging.getLogger(__name__)
 
@@ -52,16 +51,6 @@ class Endpoint:
         return f"{parts.get('user', '')}@{host}:{port}/{db}".lstrip("@")
 
 
-def _password_from(env_name: str | None) -> str | None:
-    if not env_name:
-        return None
-    value = os.environ.get(env_name)
-    if value is None:
-        raise ToolError(f"password variable {env_name} is not set")
-    register(value)
-    return value
-
-
 def source_endpoint(source: SourceConfig) -> Endpoint:
     params = {
         "host": source.host,
@@ -74,7 +63,7 @@ def source_endpoint(source: SourceConfig) -> Endpoint:
         params["sslmode"] = source.sslmode
     if source.ssl_ca:
         params["sslrootcert"] = str(source.ssl_ca)
-    return Endpoint(make_conninfo("", **params), _password_from(source.password_env))
+    return Endpoint(make_conninfo("", **params), password_from(source.password_env))
 
 
 def target_endpoint(conninfo: str, password_env: str | None = None) -> Endpoint:
@@ -90,14 +79,16 @@ def target_endpoint(conninfo: str, password_env: str | None = None) -> Endpoint:
     if params.pop("sslpassword", None):
         raise ToolError("sslpassword is not supported in a connection string: `ps` would show it")
     embedded = params.pop("password", None)
-    password = _password_from(password_env) if password_env else embedded
+    password = password_from(password_env) if password_env else embedded
     register(password)
     params["application_name"] = "backup-guard"
     return Endpoint(make_conninfo("", **params), password)
 
 
 def tool_major_version(name: str) -> int:
-    out = subprocess.run([find_tool(name), "--version"], capture_output=True, text=True, check=True)
+    out = subprocess.run(
+        [find_tool(name), "--version"], env=child_env(), capture_output=True, text=True, check=True
+    )
     match = re.search(r"(\d+)(?:\.\d+)?", out.stdout)
     if not match:
         raise ToolError(f"cannot read version of {name}: {out.stdout!r}")

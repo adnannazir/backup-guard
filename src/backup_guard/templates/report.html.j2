@@ -40,7 +40,7 @@
 </head>
 <body>
 <main>
-  <h1>{% if label %}{{ label }} · {% endif %}PostgreSQL backups</h1>
+  <h1>{% if label %}{{ label }} · {% endif %}{{ engine }} backups</h1>
   <div class="muted">Made {{ generated }} by backup-guard {{ version }}. If that is long ago, backup-guard itself has stopped.</div>
 
   {% if health.ok %}

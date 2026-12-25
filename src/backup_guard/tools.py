@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Sequence
 from typing import Protocol
 
-from .secrets import mask
+from .secrets import mask, register
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +26,17 @@ class ToolError(Exception):
     def __init__(self, message: str, stderr: str = "") -> None:
         super().__init__(message)
         self.stderr = stderr
+
+
+def password_from(env_name: str | None, required: bool = True) -> str | None:
+    """The password in an environment variable, from now on hidden in all output."""
+    if not env_name:
+        return None
+    value = os.environ.get(env_name)
+    if value is None and required:
+        raise ToolError(f"password variable {env_name} is not set")
+    register(value)
+    return value
 
 
 def find_tool(name: str) -> str:

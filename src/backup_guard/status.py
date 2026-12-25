@@ -34,6 +34,7 @@ class Health:
     kinds: dict[str, KindHealth] = field(default_factory=dict)
     checked_at: datetime = field(default_factory=utcnow)
     remote_on: bool = False
+    engine: str = "postgresql"
 
     @property
     def main(self) -> KindHealth:
@@ -273,7 +274,13 @@ def check_health(cfg: Config, now: datetime | None = None) -> Health:
     everything = list_runs(storage, include_partial=True, source_key=cfg.source.key)
     runs = [r for r in everything if r.status != "partial"]
     mark_missing_files(runs)
-    health = Health(ok=True, runs=runs, checked_at=now, remote_on=bool(cfg.remote))
+    health = Health(
+        ok=True,
+        runs=runs,
+        checked_at=now,
+        remote_on=bool(cfg.remote),
+        engine=cfg.source.engine,
+    )
     for kind in cfg.kinds:
         health.kinds[kind] = _kind_health(cfg, kind, runs)
         health.problems += _kind_problems(cfg, health.kinds[kind], now)

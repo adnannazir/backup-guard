@@ -1,0 +1,40 @@
+# backup-guard image for MySQL and MariaDB: their client programs + Python.
+#
+# The client programs come from the official image of the database, which has to be of the same
+# version as your server, or newer:
+#   docker build -f Dockerfile.mysql --build-arg CLIENT=mysql:8.4 -t backup-guard:mysql .
+#   docker build -f Dockerfile.mysql --build-arg CLIENT=mariadb:11.8 -t backup-guard:mariadb .
+ARG CLIENT=mysql:8.4
+ARG PYTHON_VERSION=3.12
+
+FROM ${CLIENT} AS client
+RUN mkdir -p /out/bin /out/lib && cd /usr/bin \
+ && if [ -e mariadb-dump ]; then set -- mariadb mariadb-dump; else set -- mysql mysqldump; fi \
+ && cp "$@" /out/bin/ \
+ && cp -L $(ldd "$1" | awk '/lib(ncurses|edit|bsd|md)\./ {print $3}') /out/lib/
+
+FROM python:${PYTHON_VERSION}-slim-trixie
+LABEL org.opencontainers.image.source="https://github.com/adnannazir/backup-guard" \
+      org.opencontainers.image.licenses="MIT"
+# The two programs, and the few libraries that the Python image does not have.
+COPY --from=client /out/ /usr/local/
+RUN ldconfig
+
+COPY pyproject.toml README.md /build/
+COPY src /build/src
+RUN python3 -m venv /opt/backup-guard \
+ && /opt/backup-guard/bin/pip install --no-cache-dir '/build[all]' && rm -rf /build
+
+RUN useradd --system --uid 999 --home-dir /var/lib/backup-guard backup-guard \
+ && mkdir -p /var/lib/backup-guard/backups /var/lib/backup-guard/report /etc/backup-guard \
+ && chown -R backup-guard:backup-guard /var/lib/backup-guard \
+ && chmod 700 /var/lib/backup-guard/backups
+
+ENV PATH=/opt/backup-guard/bin:$PATH \
+    BACKUP_GUARD_CONFIG=/etc/backup-guard/backup-guard.yml \
+    PYTHONUNBUFFERED=1
+
+USER backup-guard
+WORKDIR /var/lib/backup-guard
+ENTRYPOINT ["backup-guard"]
+CMD ["schedule", "--now"]

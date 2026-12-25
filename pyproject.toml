@@ -32,7 +32,8 @@ dependencies = [
 [project.optional-dependencies]
 s3 = ["boto3>=1.36"]
 encryption = ["pyrage>=1.2"]
-all = ["backup-guard[s3,encryption]"]
+mysql = ["PyMySQL[rsa]>=1.1"]
+all = ["backup-guard[s3,encryption,mysql]"]
 dev = ["backup-guard[all]", "pytest>=8", "pytest-xdist>=3", "ruff>=0.5"]
 
 [project.scripts]
@@ -50,7 +51,10 @@ backup_guard = ["templates/*.j2"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["integration: starts real PostgreSQL servers (see tests/clusters.py)"]
+markers = [
+  "integration: starts real PostgreSQL servers (see tests/clusters.py)",
+  "mysql: needs two MySQL or MariaDB servers (see tests/mysql_servers.py)",
+]
 
 [tool.ruff]
 line-length = 100

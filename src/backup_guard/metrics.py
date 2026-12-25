@@ -94,7 +94,8 @@ def _add_kind(page: _Page, kind: KindHealth, labels: dict[str, str]) -> None:
 def render_metrics(cfg: Config, health: Health) -> str:
     page = _Page()
     base = {"server": cfg.alerts.label or cfg.source.key}
-    page.add("info", "Version of backup-guard.", 1, **base, version=__version__)
+    engine = cfg.source.engine
+    page.add("info", "Version and engine.", 1, **base, version=__version__, engine=engine)
     page.add("healthy", "1 if `backup-guard status` finds no problem.", health.ok, **base)
     page.add("problems", "Number of problems found.", len(health.problems), **base)
     page.add("checked_timestamp_seconds", "When this was made.", _stamp(health.checked_at), **base)
