@@ -1,0 +1,29 @@
+# Adds an S3 server and encrypted off-site copies to the demo.
+# The key pair is made at the first start. In real life, keep the secret key somewhere else.
+
+services:
+  s3:
+    image: chrislusf/seaweedfs:latest
+    command: server -s3 -s3.config=/etc/s3.json -dir=/data
+    volumes:
+      - ./s3.demo.json:/etc/s3.json:ro
+      - s3:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/status"]
+      interval: 3s
+      retries: 40
+
+  pgguard:
+    environment:
+      S3_ACCESS_KEY: demo-access-key
+      S3_SECRET_KEY: demo-secret-key
+    volumes:
+      - ./pgguard.demo-offsite.yml:/etc/pgguard/pgguard.yml:ro
+      - ./start-offsite.sh:/demo/start-offsite.sh:ro
+    entrypoint: ["sh", "/demo/start-offsite.sh"]
+    command: []
+    depends_on:
+      s3: {condition: service_healthy}
+
+volumes:
+  s3:

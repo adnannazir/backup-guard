@@ -1,18 +1,23 @@
 # One-command demo:  docker compose up --build
 #   Report:      http://localhost:8080
 #   Alert inbox: http://localhost:8025
+#   Metrics:     http://localhost:9748/metrics
+# With encrypted off-site copies in a local S3 server as well:
+#   docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 # Passwords below are for this throwaway demo only.
 
 name: pgguard-demo
 
 services:
   source-db:
-    image: postgres:16
+    image: postgres:16-bookworm
     environment:
       POSTGRES_DB: shop
       POSTGRES_PASSWORD: demo-source-password
+      POSTGRES_INITDB_ARGS: --data-checksums
     volumes:
-      - ./seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+      - ./seed.sql:/docker-entrypoint-initdb.d/10-seed.sql:ro
+      - ./allow-replication.sh:/docker-entrypoint-initdb.d/20-allow-replication.sh:ro
     healthcheck:
       # 127.0.0.1 only answers after the init scripts have finished
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "analytics"]
@@ -20,7 +25,7 @@ services:
       retries: 40
 
   scratch-db:
-    image: postgres:16
+    image: postgres:16-bookworm
     environment:
       POSTGRES_PASSWORD: demo-scratch-password
     healthcheck:
@@ -31,7 +36,7 @@ services:
   mailpit:
     image: axllent/mailpit:latest
     ports:
-      - "8025:8025"
+      - "127.0.0.1:8025:8025"
 
   pgguard:
     image: pgbackup-guard:demo
@@ -46,6 +51,8 @@ services:
       - ./pgguard.demo.yml:/etc/pgguard/pgguard.yml:ro
       - backups:/var/lib/pgguard/backups
       - report:/var/lib/pgguard/report
+    ports:
+      - "127.0.0.1:9748:9748"
     depends_on:
       source-db: {condition: service_healthy}
       scratch-db: {condition: service_healthy}
@@ -62,7 +69,7 @@ services:
         volume: {nocopy: true}
     depends_on: [pgguard]
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
 
 volumes:
   backups:

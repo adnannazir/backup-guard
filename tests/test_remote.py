@@ -374,3 +374,19 @@ def test_truncated_age_file_is_refused(tmp_path, keys):
 def test_the_bucket_does_not_name_the_server():
     assert re.fullmatch(r"server-[0-9a-f]{12}", source_id("db.example.com:5432"))
     assert Run is not None
+
+
+def test_keygen(tmp_path):
+    from click.testing import CliRunner
+
+    from pgguard.cli import main
+    from pgguard.crypto import is_exposed, load_identities, parse_recipients
+
+    path = tmp_path / "new.key"
+    result = CliRunner().invoke(main, ["keygen", "-o", str(path)])
+    public = result.output.strip()
+    assert parse_recipients([public]) and not is_exposed(path)
+    assert str(load_identities(path)[0].to_public()) == public
+    before = path.read_text()
+    assert CliRunner().invoke(main, ["keygen", "-o", str(path)]).exit_code == 1
+    assert path.read_text() == before

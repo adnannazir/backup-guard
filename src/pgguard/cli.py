@@ -24,7 +24,7 @@ from . import __version__
 from .alerts import Event, channels, notify
 from .backup import BackupError, check_free_space, prepare_storage
 from .config import Config, ConfigError, load_config
-from .crypto import CryptoError, is_exposed, load_identities, parse_recipients
+from .crypto import CryptoError, generate_key, is_exposed, load_identities, parse_recipients
 from .cycle import (
     crashed,
     do_backup,
@@ -494,6 +494,26 @@ def fetch(
     except (RemoteError, CryptoError, OSError) as exc:
         _fail(str(exc))
     click.echo(f"fetched and verified {fetched.run_id} in {fetched.path}")
+
+
+@main.command()
+@click.option(
+    "-o",
+    "--output",
+    required=True,
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="New file for the secret key.",
+)
+def keygen(output: Path) -> None:
+    """Make a key pair for encrypted off-site copies.
+
+    Prints the public key for remote.encryption.recipients. Keep the file somewhere other
+    than the backup server and the bucket: without it, nobody can read the copies.
+    """
+    try:
+        click.echo(generate_key(output))
+    except (CryptoError, OSError) as exc:
+        _fail(str(exc))
 
 
 # --------------------------------------------------------------------------- prune, delete

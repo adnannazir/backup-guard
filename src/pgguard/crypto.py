@@ -8,6 +8,7 @@ them without this tool.
 from __future__ import annotations
 
 import hashlib
+import os
 import stat
 from pathlib import Path
 from typing import IO, Any
@@ -69,6 +70,19 @@ def load_identities(path: Path) -> list[Any]:
     if not found:
         raise CryptoError(f"{path} holds no key")
     return found
+
+
+def generate_key(path: Path) -> str:
+    """Write a new age secret key, readable for this user only. Returns the public key."""
+    identity = _pyrage().x25519.Identity.generate()
+    public = str(identity.to_public())
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise CryptoError(f"{path} already exists; it was not changed") from None
+    with os.fdopen(fd, "w") as fh:
+        fh.write(f"# public key: {public}\n{identity}\n")
+    return public
 
 
 def is_exposed(path: Path) -> bool:
