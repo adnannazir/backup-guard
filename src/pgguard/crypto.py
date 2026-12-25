@@ -111,6 +111,6 @@ def decrypt_file(source: Path, target: Path, identities: list[Any]) -> None:
     try:
         with source.open("rb") as raw, target.open("wb") as out:
             pyrage.decrypt_io(raw, out, identities)
-    except pyrage.DecryptError as exc:
+    except (pyrage.DecryptError, OSError) as exc:  # a cut-off file comes back as an OSError
         target.unlink(missing_ok=True)
         raise CryptoError(f"cannot decrypt {source.name}: {exc}") from exc
