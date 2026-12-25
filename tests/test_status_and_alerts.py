@@ -4,7 +4,6 @@ from unittest import mock
 
 from pgguard.alerts import Event, notify
 from pgguard.config import AlertsConfig, Config
-from pgguard.manifest import list_runs
 from pgguard.report import render_html, render_text
 from pgguard.status import check_health, restore_test_due
 
@@ -17,6 +16,10 @@ def config(storage, **extra):
     data = {"backup": {"storage": str(storage)}}
     data.update(extra)
     return Config.model_validate(data)
+
+
+def logical(cfg):
+    return check_health(cfg, now=NOW).kinds["logical"]
 
 
 def test_healthy_with_recent_backup(storage):
@@ -64,11 +67,11 @@ def test_failed_restore_test_is_reported(storage):
 def test_restore_test_due(storage):
     run = make_run(storage, NOW - timedelta(hours=2))
     cfg = config(storage, restore_test={"target": "host=scratch", "every": "1d"})
-    assert restore_test_due(cfg, list_runs(storage), NOW)
+    assert restore_test_due(cfg, logical(cfg), NOW)
     run.data["restore_test"] = {"run_id": run.run_id, "ok": True, "finished_at": NOW.isoformat()}
     run.save()
-    assert not restore_test_due(cfg, list_runs(storage), NOW + timedelta(hours=5))
-    assert restore_test_due(cfg, list_runs(storage), NOW + timedelta(days=1))
+    assert not restore_test_due(cfg, logical(cfg), NOW + timedelta(hours=5))
+    assert restore_test_due(cfg, logical(cfg), NOW + timedelta(days=1))
 
 
 def test_success_is_quiet_unless_asked():

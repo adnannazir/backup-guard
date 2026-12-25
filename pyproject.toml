@@ -45,7 +45,7 @@ pgguard = ["templates/*.j2"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["integration: needs a real PostgreSQL (set PGGUARD_TEST_DSN)"]
+markers = ["integration: starts real PostgreSQL servers (see tests/clusters.py)"]
 
 [tool.ruff]
 line-length = 100

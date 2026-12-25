@@ -1,0 +1,319 @@
+"""The work behind the commands: backup, test, copy off-site, clean up, look at the result.
+
+Each step returns an Event, which is what the alerts, the exit code and the terminal use.
+No step may end in a traceback without an alert: a crash is an event as well.
+"""
+
+from __future__ import annotations
+
+import logging
+import shutil
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+from .alerts import Event
+from .backup import BackupError, run_backup
+from .config import Config
+from .crypto import CryptoError
+from .durations import human_duration, human_size, parse_duration
+from .lock import StorageLock
+from .manifest import Run, find_run, is_good, list_runs, save_state, utcnow
+from .metrics import write_textfile
+from .pgtools import PgToolError
+from .physical import run_physical_backup
+from .physical_test import remove_leftovers as remove_old_copies
+from .physical_test import run_physical_test
+from .remote import Listing, RemoteError, RemoteStore
+from .remote import remove_leftovers as remove_old_uploads
+from .report import write_report
+from .restore_test import RestoreTestError, run_restore_test, save_result
+from .retention import apply_prune, empty_trash, plan_prune
+from .secrets import mask
+from .status import (
+    Health,
+    check_health,
+    mark_missing_files,
+    physical_due,
+    remote_test_due,
+    restore_test_due,
+)
+from .verify import runs_to_reverify, verify_run
+
+log = logging.getLogger(__name__)
+
+_FETCH_PREFIX = ".offsite-test-"
+
+
+def locked(cfg: Config) -> StorageLock:
+    """Take the storage folder for this process and clean up after runs that were killed."""
+    storage = cfg.backup.storage
+    storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return _CleanLock(cfg)
+
+
+class _CleanLock(StorageLock):
+    def __init__(self, cfg: Config) -> None:
+        super().__init__(cfg.backup.storage)
+        self.cfg = cfg
+
+    def __enter__(self) -> StorageLock:
+        super().__enter__()
+        storage = self.cfg.backup.storage
+        try:
+            empty_trash(storage)
+            remove_old_uploads(storage)
+            remove_old_copies(storage)
+            for path in storage.glob(f"{_FETCH_PREFIX}*"):
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError as exc:
+            log.warning("clean-up: %s", exc)
+        return self
+
+
+def crashed(kind: str, exc: Exception) -> Event:
+    log.exception("%s crashed", kind)
+    text = mask(f"{type(exc).__name__}: {exc}")
+    return Event(kind, False, f"{kind.replace('_', ' ')} crashed", [text])
+
+
+def _own_runs(cfg: Config) -> list[Run]:
+    return list_runs(cfg.backup.storage, source_key=cfg.source.key)
+
+
+# ----------------------------------------------------------------------------- backup
+
+
+def do_backup(cfg: Config, kind: str = "logical") -> Event:
+    take = run_physical_backup if kind == "physical" else run_backup
+    name = "physical backup" if kind == "physical" else "backup"
+    try:
+        run = take(cfg)
+        result = verify_run(run)
+    except (BackupError, PgToolError) as exc:
+        return Event("backup", False, f"{name} could not start", [mask(str(exc))])
+    except Exception as exc:
+        return crashed("backup", exc)
+    details = [
+        f"{f['database'] or f['name']}: {human_size(f['size'])} in "
+        f"{human_duration(f['duration_s'])}"
+        for f in run.files
+    ]
+    details += run.data["errors"] + [p for p in result["problems"] if p not in run.data["errors"]]
+    ok = run.ok and result["ok"]
+    count = len(run.data["databases"])
+    what = (
+        f"{count} database(s)" if kind == "logical" else f"the whole cluster, {count} database(s)"
+    )
+    title = f"{name} of {what}, {human_size(run.size_bytes)}" if ok else f"{name} failed"
+    return Event("backup", ok, title, details, run_id=run.run_id)
+
+
+# ----------------------------------------------------------------------------- restore test
+
+
+def _test_details(result: dict) -> list[str]:
+    details = []
+    for db in result["databases"]:
+        failed = [c for c in db["checks"] if not c["ok"]]
+        if failed:
+            details += [f"{db['database']} / {c['name']}: {c['detail']}" for c in failed]
+        else:
+            took = f"restored in {human_duration(db['restore_s'])}, " if "restore_s" in db else ""
+            details.append(f"{db['database']}: {took}{len(db['checks'])} checks passed")
+    return details
+
+
+def _test_run(cfg: Config, run: Run) -> dict:
+    return run_physical_test(cfg, run) if run.type == "physical" else run_restore_test(cfg, run)
+
+
+def do_restore_test(cfg: Config, run_id: str | None = None, kind: str = "logical") -> Event:
+    run = find_run(_own_runs(cfg), run_id, kind)
+    if run is None:
+        what = f"no backup {run_id}" if run_id else f"no good {kind} backup to test"
+        return Event("restore_test", False, "restore test skipped", [what])
+    try:
+        result = _test_run(cfg, run)
+        save_result(cfg.backup.storage, run, result)
+    except (RestoreTestError, PgToolError) as exc:
+        title = "restore test could not run"
+        return Event("restore_test", False, title, [mask(str(exc))], run_id=run.run_id)
+    except Exception as exc:
+        return crashed("restore_test", exc)
+    title = (
+        f"backup {run.run_id} restored and checked in {human_duration(result['duration_s'])}"
+        if result["ok"]
+        else f"restore test of backup {run.run_id} failed"
+    )
+    return Event("restore_test", result["ok"], title, _test_details(result), run_id=run.run_id)
+
+
+# ----------------------------------------------------------------------------- off-site
+
+
+def do_push(cfg: Config, run_id: str | None = None) -> tuple[Event, Listing | None]:
+    """Copy every good run that is not off-site yet, or one run."""
+    copied: list[Run] = []
+    details: list[str] = []
+    try:
+        store = RemoteStore(cfg)
+        listing = store.list()
+        runs = _own_runs(cfg)
+        if run_id:
+            runs = [r for r in runs if r.run_id == run_id]
+            if not runs:
+                return Event("offsite", False, "off-site copy failed", [f"no run {run_id}"]), None
+        for run in store.pending(runs, listing):
+            info = store.push(run)
+            copied.append(run)
+            details.append(f"{run.run_id}: {human_size(info['size'])} to {store.describe()}")
+        if copied:
+            listing = store.list()  # what the bucket says now, not what we hope it holds
+            there = {r.run_id for r in listing.runs if is_good(r)}
+            if lost := [r.run_id for r in copied if r.run_id not in there]:
+                raise RemoteError(f"copied, but not found off-site afterwards: {', '.join(lost)}")
+    except (RemoteError, CryptoError) as exc:
+        return Event("offsite", False, "off-site copy failed", [*details, mask(str(exc))]), None
+    except Exception as exc:
+        return crashed("offsite", exc), None
+    title = f"{len(copied)} backup(s) copied off-site" if copied else "everything is off-site"
+    return Event("offsite", True, title, details), listing
+
+
+def do_remote_test(cfg: Config, kind: str, run_id: str | None = None) -> Event:
+    """Fetch the newest off-site copy and restore-test that, not the local files."""
+    storage = cfg.backup.storage
+    try:
+        store = RemoteStore(cfg)
+        found = find_run(store.list().runs, run_id, None if run_id else kind)
+        if found is None:
+            return Event("restore_test", False, "off-site restore test skipped", ["nothing there"])
+        temp = Path(tempfile.mkdtemp(prefix=_FETCH_PREFIX, dir=storage))
+        try:
+            run = store.fetch(found.run_id, temp)
+            result = _test_run(cfg, run)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+        save_state(storage, cfg.source.key, f"restore-test.offsite-{run.type}", result)
+    except (RemoteError, CryptoError, RestoreTestError, PgToolError) as exc:
+        return Event("restore_test", False, "off-site restore test could not run", [mask(str(exc))])
+    except Exception as exc:
+        return crashed("restore_test", exc)
+    title = (
+        f"off-site copy {run.run_id} fetched, restored and checked"
+        if result["ok"]
+        else f"restore test of off-site copy {run.run_id} failed"
+    )
+    return Event("restore_test", result["ok"], title, _test_details(result), run_id=run.run_id)
+
+
+# ----------------------------------------------------------------------------- clean-up
+
+
+def do_prune(cfg: Config, dry_run: bool = False) -> tuple[list[str], str | None, list[str]]:
+    """Returns (deleted, reason for pausing or None, errors)."""
+    runs = list_runs(cfg.backup.storage, include_partial=True)
+    # Never trust a manifest alone: a kept run whose files are gone is not a backup.
+    mark_missing_files(runs)
+    plan = plan_prune(runs, cfg.retention_for, utcnow())
+    deleted, errors = apply_prune(plan, dry_run=dry_run)
+    return deleted, plan.paused, errors
+
+
+def do_remote_prune(cfg: Config, listing: Listing | None = None, dry_run: bool = False):
+    """Like do_prune, for the off-site copies."""
+    try:
+        store = RemoteStore(cfg)
+        return store.prune(listing or store.list(), utcnow(), dry_run)
+    except RemoteError as exc:
+        return [], None, [mask(str(exc))]
+
+
+# ----------------------------------------------------------------------------- full cycle
+
+
+def publish(cfg: Config, health: Health) -> list[str]:
+    """Write the report and the metrics file. A broken report must not hide a good backup."""
+    errors = []
+    jobs: list[tuple[str, Path | None, Callable[[Path], None]]] = [
+        (
+            "report",
+            cfg.schedule.report_path,
+            lambda path: write_report(health, path, cfg.alerts.label),
+        ),
+        ("metrics file", cfg.metrics.textfile, lambda path: write_textfile(cfg, health, path)),
+    ]
+    for name, path, write in jobs:
+        if path:
+            try:
+                write(path)
+            except OSError as exc:
+                log.error("%s: %s", name, exc)
+                errors.append(f"{name} could not be written: {exc}")
+    return errors
+
+
+def do_cycle(cfg: Config) -> Event:
+    details: list[str] = []
+    events: list[Event] = []
+
+    def note(event: Event, always: bool = False) -> None:
+        events.append(event)
+        details.append(("✓ " if event.ok else "✗ ") + event.title)
+        if always or not event.ok:
+            details.extend(f"   {d}" for d in event.details)
+
+    fresh: set[str] = set()
+    for kind in cfg.kinds:
+        if kind == "physical" and not physical_due(cfg, check_health(cfg).kinds[kind]):
+            continue
+        event = do_backup(cfg, kind)
+        note(event)
+        if event.ok:
+            fresh.add(kind)
+
+    if cfg.backup.reverify_every:
+        every = parse_duration(cfg.backup.reverify_every)
+        for run in runs_to_reverify(_own_runs(cfg), every, utcnow()):
+            result = verify_run(run)
+            if not result["ok"]:
+                title = f"older backup {run.run_id} is damaged"
+                note(Event("verify", False, title, result["problems"]))
+
+    for kind in sorted(fresh):
+        if restore_test_due(cfg, check_health(cfg).kinds[kind]):
+            note(do_restore_test(cfg, kind=kind), always=True)
+
+    listing = None
+    if cfg.remote:
+        event, listing = do_push(cfg)
+        note(event)
+        for kind in cfg.kinds:
+            if event.ok and remote_test_due(cfg, check_health(cfg).kinds[kind]):
+                note(do_remote_test(cfg, kind), always=True)
+
+    deleted, paused, errors = do_prune(cfg)
+    if deleted:
+        details.append(f"✓ pruned {len(deleted)} old backup(s)")
+    if paused:
+        details.append(f"! pruning paused: {paused}")
+    # Off-site copies are deleted only when nothing at all is wrong: they may be all that is left.
+    everything_fine = all(e.ok for e in events) and not paused and check_health(cfg).ok
+    if cfg.remote and cfg.remote.prune and listing and everything_fine:
+        gone, remote_paused, remote_errors = do_remote_prune(cfg, listing)
+        errors += remote_errors
+        if gone:
+            details.append(f"✓ pruned {len(gone)} off-site backup(s)")
+        if remote_paused:
+            details.append(f"! off-site pruning paused: {remote_paused}")
+
+    health = check_health(cfg)
+    errors += publish(cfg, health)
+    details += [f"! {e}" for e in errors]
+    told = "\n".join(details)
+    details += [f"! {p}" for p in health.problems if p not in told]
+    ok = health.ok and not errors and all(e.ok for e in events)
+    title = "backup cycle completed" if ok else "backup cycle has problems"
+    run_id = next((e.run_id for e in events if e.run_id), None)
+    return Event("cycle", ok, title, details, run_id=run_id)

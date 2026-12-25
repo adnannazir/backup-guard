@@ -1,42 +1,44 @@
 """Retention: keep N daily, weekly and monthly backups, delete the rest safely.
 
-Safety rules, in order:
+Each server and each kind of backup (logical, physical) is handled on its own, so two
+servers that share a folder never use up each other's places. The safety rules:
 
-1. If the newest run failed (or failed verification), delete nothing.
+1. Nothing is deleted while something looks wrong: the newest run is not good, the latest
+   restore test failed, or a run is dated in the future because a clock was wrong.
    A broken backup job must never also eat the backups you still have.
-2. Always keep the newest `keep_last` good runs, whatever their age.
-3. For daily, weekly and monthly, keep the newest good run in each of the
-   newest N days / ISO weeks / months that have a good run. Counting only
-   periods that have backups means a job that stopped for a month does not
-   cause old backups to expire.
-4. Failed runs older than the newest good run are deleted.
-5. Unfinished (.partial) folders older than a day are deleted; they are
-   left over from a crash.
-6. Folders whose names are not run ids are never touched.
+2. The newest `keep_last` good runs always stay, whatever their age, and so does the newest
+   run that passed a restore test.
+3. For daily, weekly and monthly, keep the newest good run in each of the newest N
+   days / ISO weeks / months that have a good run. Counting only periods that have
+   backups means a job that stopped for a month does not cause old backups to expire.
+4. A run that failed a later check (damaged file, failed restore test) does not take the
+   place of a good one, but it stays as long as it would have stayed undamaged: part of it
+   may still be the only copy of something.
+5. Runs whose backup job failed are deleted once a newer good run exists.
+6. Unfinished (.partial) folders older than a day are deleted; a crash left them behind.
+7. Runs without a readable manifest, and folders whose names are not run ids, are never
+   touched.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import shutil
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from .config import RetentionConfig
-from .manifest import Run
+from .manifest import PARTIAL_SUFFIX, Run, is_good, parse_run_id
 
 log = logging.getLogger(__name__)
 
 STALE_PARTIAL_AGE = timedelta(days=1)
-
-
-def is_good(run: Run) -> bool:
-    if not run.ok:
-        return False
-    verify = run.data.get("verify")
-    return not (verify and not verify.get("ok"))
+CLOCK_TOLERANCE = timedelta(minutes=10)
+TRASH_PREFIX = ".deleting-"
 
 
 @dataclass
@@ -49,6 +51,10 @@ class PrunePlan:
         return self.keep.get(run_id, [])
 
 
+def restore_failed(run: Run) -> bool:
+    return bool(run.restore_test) and not run.restore_test.get("ok")
+
+
 def _bucketed(runs: Iterable[Run], key: Callable[[datetime], tuple]) -> list[Run]:
     """Newest run per bucket, newest bucket first."""
     buckets: OrderedDict[tuple, Run] = OrderedDict()
@@ -59,64 +65,138 @@ def _bucketed(runs: Iterable[Run], key: Callable[[datetime], tuple]) -> list[Run
     return list(buckets.values())
 
 
-def plan_prune(runs: list[Run], policy: RetentionConfig, now: datetime) -> PrunePlan:
-    plan = PrunePlan()
-    finished = sorted((r for r in runs if r.status != "partial"), key=lambda r: r.run_id)
-    good = [r for r in finished if is_good(r)]
-
-    for run in runs:
-        if run.status == "partial":
-            if now - run.started_at > STALE_PARTIAL_AGE:
-                plan.delete.append((run, "unfinished run older than a day"))
-            else:
-                plan.keep.setdefault(run.run_id, []).append("unfinished, may still be running")
-
-    if not good:
-        plan.paused = "no good backup exists yet; nothing deleted"
-        plan.delete = [d for d in plan.delete if d[0].status == "partial"]
-        for run in finished:
-            plan.keep.setdefault(run.run_id, []).append("pruning paused")
-        return plan
-
-    if finished and not is_good(finished[-1]):
-        plan.paused = f"newest run {finished[-1].run_id} is not good; nothing deleted"
-        plan.delete = [d for d in plan.delete if d[0].status == "partial"]
-        for run in finished:
-            plan.keep.setdefault(run.run_id, []).append("pruning paused")
-        return plan
+def _slots(runs: list[Run], policy: RetentionConfig) -> dict[str, list[str]]:
+    kept: dict[str, list[str]] = {}
 
     def mark(selected: Iterable[Run], reason: str) -> None:
         for run in selected:
-            plan.keep.setdefault(run.run_id, []).append(reason)
+            kept.setdefault(run.run_id, []).append(reason)
 
-    newest_first = list(reversed(good))
-    mark(newest_first[: policy.keep_last], "newest")
-    mark(_bucketed(good, lambda d: (d.year, d.month, d.day))[: policy.daily], "daily")
-    mark(_bucketed(good, lambda d: tuple(d.isocalendar())[:2])[: policy.weekly], "weekly")
-    mark(_bucketed(good, lambda d: (d.year, d.month))[: policy.monthly], "monthly")
+    mark(sorted(runs, key=lambda r: r.run_id)[-policy.keep_last :], "newest")
+    mark(_bucketed(runs, lambda d: (d.year, d.month, d.day))[: policy.daily], "daily")
+    mark(_bucketed(runs, lambda d: tuple(d.isocalendar())[:2])[: policy.weekly], "weekly")
+    mark(_bucketed(runs, lambda d: (d.year, d.month))[: policy.monthly], "monthly")
+    return kept
 
-    newest_good_id = good[-1].run_id
+
+def _pause_reason(finished: list[Run], usable: list[Run], now: datetime) -> str | None:
+    if not usable:
+        return "no good backup exists yet; nothing deleted"
+    newest = finished[-1]
+    if newest.started_at > now + CLOCK_TOLERANCE:
+        return f"run {newest.run_id} is dated in the future; nothing deleted"
+    if not is_good(newest):
+        return f"newest run {newest.run_id} is not good; nothing deleted"
+    tested = [r for r in finished if r.restore_test]
+    if tested:
+        last = max(tested, key=lambda r: r.restore_test.get("finished_at") or "")
+        if restore_failed(last):
+            return f"the last restore test (run {last.run_id}) failed; nothing deleted"
+    return None
+
+
+def _plan_group(runs: list[Run], policy: RetentionConfig, now: datetime) -> PrunePlan:
+    """Finished runs of one server and one kind."""
+    plan = PrunePlan()
+    finished = sorted(runs, key=lambda r: r.run_id)
+    usable = [r for r in finished if is_good(r) and not restore_failed(r)]
+
+    plan.paused = _pause_reason(finished, usable, now)
+    if plan.paused:
+        plan.keep = {r.run_id: ["pruning paused"] for r in finished}
+        return plan
+
+    plan.keep = _slots(usable, policy)
+    proven = [r for r in usable if r.restore_test]
+    if proven:
+        plan.keep.setdefault(proven[-1].run_id, []).append("newest restore-tested")
+    # Where would each run stand if the runs that failed a later check were still fine?
+    as_if_fine = _slots([r for r in finished if r.ok], policy)
+
     for run in finished:
         if run.run_id in plan.keep:
             continue
-        if is_good(run):
-            plan.delete.append((run, "outside retention"))
-        elif run.run_id < newest_good_id:
+        if run.ok:
+            if run in usable or run.run_id not in as_if_fine:
+                plan.delete.append((run, "outside retention"))
+            else:
+                plan.keep[run.run_id] = ["failed a later check, kept for its age"]
+        else:
             plan.delete.append((run, f"{run.status} run, a newer good backup exists"))
-        else:  # pragma: no cover - newest run is good here, so this cannot happen
-            plan.keep.setdefault(run.run_id, []).append("failed but newest")
     return plan
 
 
-def apply_prune(plan: PrunePlan, dry_run: bool = False) -> list[str]:
-    deleted = []
+def plan_prune(
+    runs: list[Run], policy: RetentionConfig | Callable[[str], RetentionConfig], now: datetime
+) -> PrunePlan:
+    """Decide what to delete. `policy` may be a function that takes the kind of backup."""
+    total = PrunePlan()
+    groups: dict[tuple[str, str], list[Run]] = defaultdict(list)
+    for run in runs:
+        if run.status == "partial":
+            if now - parse_run_id(run.run_id) > STALE_PARTIAL_AGE:
+                total.delete.append((run, "unfinished run older than a day"))
+            else:
+                total.keep[run.run_id] = ["unfinished, may still be running"]
+        elif run.status == "unreadable":
+            total.keep[run.run_id] = ["manifest cannot be read; check it by hand"]
+        else:
+            groups[(run.source_key, run.type)].append(run)
+
+    paused = []
+    for (_source, kind), members in sorted(groups.items()):
+        plan = _plan_group(members, policy(kind) if callable(policy) else policy, now)
+        total.keep.update(plan.keep)
+        total.delete += plan.delete
+        if plan.paused:
+            paused.append(plan.paused)
+    if not groups:
+        paused.append("no good backup exists yet; nothing deleted")
+    total.paused = "; ".join(paused) or None
+    return total
+
+
+def _is_trash(path: Path) -> bool:
+    try:
+        parse_run_id(path.name.removeprefix(TRASH_PREFIX).removesuffix(PARTIAL_SUFFIX))
+    except ValueError:
+        return False
+    return path.name.startswith(TRASH_PREFIX) and path.is_dir() and not path.is_symlink()
+
+
+def delete_run(run: Run) -> None:
+    """Delete a run folder. It is renamed first, so a crash halfway cannot leave a folder
+    that still looks like a good backup."""
+    if run.path.is_symlink():
+        raise OSError(f"{run.path.name} is a link; delete it by hand")
+    trash = run.path.with_name(TRASH_PREFIX + run.path.name)
+    os.rename(run.path, trash)
+    shutil.rmtree(trash)
+
+
+def empty_trash(storage: Path) -> None:
+    """Finish deletions that were interrupted."""
+    for child in storage.iterdir():
+        if child.name.startswith(TRASH_PREFIX) and _is_trash(child):
+            shutil.rmtree(child)
+
+
+def apply_prune(plan: PrunePlan, dry_run: bool = False) -> tuple[list[str], list[str]]:
+    """Returns (deleted names, errors). One folder that cannot be deleted stops nothing else."""
+    deleted: list[str] = []
+    errors: list[str] = []
     for run, reason in plan.delete:
         if dry_run:
             log.info("would delete %s (%s)", run.path.name, reason)
         else:
-            shutil.rmtree(run.path)
+            try:
+                delete_run(run)
+            except OSError as exc:
+                log.error("cannot delete %s: %s", run.path.name, exc)
+                errors.append(f"cannot delete {run.path.name}: {exc}")
+                continue
             log.info("deleted %s (%s)", run.path.name, reason)
         deleted.append(run.path.name)
     if plan.paused:
         log.warning("prune: %s", plan.paused)
-    return deleted
+    return deleted, errors

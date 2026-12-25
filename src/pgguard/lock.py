@@ -12,6 +12,16 @@ class LockBusy(Exception):
     """Another pgguard process holds the lock."""
 
 
+def is_locked(storage: Path) -> bool:
+    """True when a pgguard run is working in this folder right now, or we cannot tell."""
+    try:
+        with (storage / ".pgguard.lock").open("a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+    except OSError:
+        return True
+
+
 class StorageLock:
     def __init__(self, storage: Path) -> None:
         self.path = storage / ".pgguard.lock"

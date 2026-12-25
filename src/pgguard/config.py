@@ -10,10 +10,12 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
 
 import yaml
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -25,6 +27,13 @@ from pydantic import (
 from . import secrets
 from .durations import parse_duration
 
+# Options that would write the dump somewhere else, leave the data out of it, or show a password.
+_REFUSED_DUMP_LONG = (
+    "--file --format --dbname --jobs --snapshot --schema-only --data-only --section --no-data "
+    "--no-schema --statistics-only --enable-row-security --password --host --port --username"
+).split()
+_REFUSED_DUMP_SHORT = ("-f", "-F", "-d", "-j", "-s", "-a", "-W", "-h", "-p", "-U")
+
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
@@ -35,6 +44,15 @@ class ConfigError(Exception):
 class _Strict(BaseModel):
     # Values may come from ${SECRET} variables, so they must never show up in error messages.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+
+def _check_duration(value: str | None) -> str | None:
+    if value is not None:
+        parse_duration(value)
+    return value
+
+
+Duration = Annotated[str, AfterValidator(_check_duration)]
 
 
 class SourceConfig(_Strict):
@@ -51,12 +69,32 @@ class SourceConfig(_Strict):
     databases: list[str] | Literal["all"] = "all"
     exclude: list[str] = Field(default_factory=lambda: ["template0", "template1"])
 
+    @property
+    def key(self) -> str:
+        """Tells the runs of different servers apart when they share a storage folder."""
+        return f"{self.host}:{self.port}"
+
 
 class BackupConfig(_Strict):
     storage: Path
     min_free_space_gb: float = 1.0
-    compress: int = Field(default=6, ge=0, le=9)
+    compress: int | str = Field(
+        default=6, description="0 to 9 for gzip, or a pg_dump 16+ method such as 'zstd:3' or 'lz4'."
+    )
     include_globals: bool = True
+    include_role_passwords: bool = Field(
+        default=False, description="Save role password hashes too. Needs a superuser."
+    )
+    timeout: Duration = Field(default="1d", description="Stop a pg_dump that runs longer.")
+    lock_timeout: Duration = Field(
+        default="10m", description="Give up when a table stays locked by someone else this long."
+    )
+    reverify_every: Duration | None = Field(
+        default="7d", description="`run` re-reads kept backups this often to find damaged files."
+    )
+    require_mount: Path | None = Field(
+        default=None, description="Refuse to run when this folder is not a mounted file system."
+    )
     count_rows_max: int = Field(
         default=1_000_000,
         ge=0,
@@ -64,6 +102,28 @@ class BackupConfig(_Strict):
         "same snapshot pg_dump uses, so restore tests can compare exact numbers. 0 turns it off.",
     )
     pg_dump_args: list[str] = Field(default_factory=list)
+
+    @field_validator("compress")
+    @classmethod
+    def _valid_compress(cls, value: int | str) -> int | str:
+        text = str(value)
+        if not re.fullmatch(r"\d|(gzip|lz4|zstd|none)(:[a-z0-9=,]+)?", text):
+            raise ValueError("use 0 to 9, or a method such as zstd, zstd:3, lz4 or gzip:6")
+        return int(text) if text.isdigit() else text
+
+    @field_validator("pg_dump_args")
+    @classmethod
+    def _safe_dump_args(cls, value: list[str]) -> list[str]:
+        for arg in value:
+            name = arg.split("=", 1)[0]
+            if name.startswith("--"):
+                # pg_dump accepts shortened names, so --schema-o means --schema-only.
+                refused = name != "--schema" and any(o.startswith(name) for o in _REFUSED_DUMP_LONG)
+            else:
+                refused = name.startswith(_REFUSED_DUMP_SHORT)
+            if refused:
+                raise ValueError(f"{name} is not allowed: the backup would be incomplete or lost")
+        return value
 
 
 class RetentionConfig(_Strict):
@@ -94,7 +154,7 @@ class RestoreTestConfig(_Strict):
         "Restore-test databases are created and dropped there. Never point this at production."
     )
     password_env: str | None = None
-    every: str = "1d"
+    every: Duration = "1d"
     row_count_tolerance: float = Field(default=0.25, ge=0, le=1)
     row_count_min_rows: int = Field(
         default=100, ge=0, description="Tables smaller than this are not compared."
@@ -105,13 +165,111 @@ class RestoreTestConfig(_Strict):
         description="Tables estimated above this size are not counted exactly after restore.",
     )
     keep_on_failure: bool = False
+    timeout: Duration = Field(default="1d", description="Stop a pg_restore that runs longer.")
+    allow_same_server: bool = Field(
+        default=False, description="Allow a target that is the server being backed up."
+    )
     checks: list[SqlCheck] = Field(default_factory=list)
 
-    @field_validator("every")
-    @classmethod
-    def _valid_every(cls, value: str) -> str:
-        parse_duration(value)
-        return value
+
+class PhysicalTestConfig(_Strict):
+    enabled: bool = True
+    every: Duration = "1w"
+    work_dir: Path | None = Field(
+        default=None,
+        description="The cluster is unpacked and started here. Default: inside the storage folder.",
+    )
+    bin_dir: Path | None = Field(
+        default=None, description="Folder with postgres, pg_ctl and pg_verifybackup."
+    )
+    start_timeout: Duration = Field(default="30m", description="Time allowed for WAL replay.")
+    timeout: Duration = Field(default="1d", description="Limit for each checking tool.")
+    checks: list[SqlCheck] = Field(default_factory=list)
+
+
+class PhysicalConfig(_Strict):
+    every: Duration = "1w"
+    compress: int = Field(default=6, ge=0, le=9, description="gzip level, 0 for none.")
+    checkpoint: Literal["fast", "spread"] = "spread"
+    max_rate: str | None = Field(
+        default=None, pattern=r"^\d+[kM]?$", description="Transfer limit per second, e.g. 50M."
+    )
+    timeout: Duration = "2d"
+    retention: RetentionConfig = Field(
+        default_factory=lambda: RetentionConfig(keep_last=2, daily=0, weekly=4, monthly=0)
+    )
+    restore_test: PhysicalTestConfig = Field(default_factory=PhysicalTestConfig)
+
+
+class EncryptionConfig(_Strict):
+    recipients: list[str] = Field(
+        default_factory=list, description="Public keys: age1..., ssh-ed25519 ... or ssh-rsa ..."
+    )
+    recipients_file: Path | None = Field(default=None, description="More of them, one per line.")
+    identity_file: Path | None = Field(
+        default=None,
+        description="Secret key. Only needed to fetch and to test off-site copies; "
+        "best kept away from the backup server.",
+    )
+
+    @model_validator(mode="after")
+    def _someone_can_read_it(self) -> EncryptionConfig:
+        if not self.recipients and not self.recipients_file:
+            raise ValueError("encryption needs recipients or recipients_file")
+        return self
+
+    def all_recipients(self) -> list[str]:
+        lines = list(self.recipients)
+        if self.recipients_file:
+            try:
+                lines += self.recipients_file.read_text().splitlines()
+            except OSError as exc:
+                raise ConfigError(f"cannot read {self.recipients_file}: {exc.strerror}") from None
+        return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+
+
+class RemoteConfig(_Strict):
+    bucket: str = Field(min_length=1)
+    prefix: str = Field(default="pgbackup-guard", description="Folder inside the bucket.")
+    endpoint_url: str | None = Field(
+        default=None, description="For anything but AWS, e.g. https://minio.example.com:9000"
+    )
+    region: str | None = None
+    access_key_env: str | None = Field(
+        default=None,
+        description="Variable with the access key. Without it, boto3 looks in its usual places.",
+    )
+    secret_key_env: str | None = None
+    session_token_env: str | None = None
+    path_style: bool = Field(default=False, description="Needed by most self-hosted servers.")
+    ca_bundle: Path | None = None
+    storage_class: str | None = Field(default=None, description="e.g. STANDARD_IA")
+    sse: Literal["AES256", "aws:kms"] | None = Field(
+        default=None, description="Encryption by the storage service, on top of `encryption`."
+    )
+    sse_kms_key_id: str | None = None
+    checksums: bool = Field(
+        default=True, description="Send SHA-256 checksums. Turn off for servers that refuse them."
+    )
+    encryption: EncryptionConfig | None = None
+    prune: bool = Field(
+        default=True, description="Off: never delete off-site, for keys that may not delete."
+    )
+    retention: RetentionConfig | None = Field(
+        default=None, description="For off-site logical backups. Default: same as `retention`."
+    )
+    physical_retention: RetentionConfig | None = Field(
+        default=None, description="Default: same as `physical.retention`."
+    )
+    restore_test_every: Duration | None = Field(
+        default=None, description="Also fetch the newest off-site copy and restore-test it."
+    )
+
+    @model_validator(mode="after")
+    def _keys_come_in_pairs(self) -> RemoteConfig:
+        if bool(self.access_key_env) != bool(self.secret_key_env):
+            raise ValueError("give both access_key_env and secret_key_env, or neither")
+        return self
 
 
 class EmailConfig(_Strict):
@@ -155,24 +313,66 @@ class AlertsConfig(_Strict):
     label: str = Field(default="", description="Shown in alerts, e.g. 'shop-prod'.")
 
 
+class MetricsConfig(_Strict):
+    textfile: Path | None = Field(
+        default=None, description="Write here after every run, for node_exporter."
+    )
+    listen: str | None = Field(
+        default=None,
+        pattern=r"^(\[[0-9a-fA-F:]+\]|[^:\s]*):\d{1,5}$",
+        description="host:port for /metrics and /healthz while `pgguard schedule` runs.",
+    )
+
+
 class ScheduleConfig(_Strict):
-    backup_every: str = "1d"
+    at: str | None = Field(
+        default=None,
+        pattern=r"^([01]\d|2[0-3]):[0-5]\d$",
+        description="Start the cycle at this time of day, e.g. '02:15', instead of backup_every.",
+    )
+    timezone: str = Field(default="UTC", description="Time zone of `at`, e.g. Europe/Berlin.")
+    backup_every: Duration = "1d"
     report_path: Path | None = None
 
-    @field_validator("backup_every")
+    @field_validator("timezone")
     @classmethod
-    def _valid_every(cls, value: str) -> str:
-        parse_duration(value)
+    def _valid_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (KeyError, ValueError, OSError):
+            raise ValueError("not a known time zone") from None
         return value
 
 
 class Config(_Strict):
     source: SourceConfig = Field(default_factory=SourceConfig)
     backup: BackupConfig
+    logical: bool = Field(default=True, description="Take pg_dump backups.")
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     restore_test: RestoreTestConfig | None = None
+    physical: PhysicalConfig | None = Field(
+        default=None, description="Also take pg_basebackup copies of the whole cluster."
+    )
+    remote: RemoteConfig | None = Field(default=None, description="Off-site copy in S3 storage.")
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    metrics: MetricsConfig = Field(default_factory=MetricsConfig)
+
+    @model_validator(mode="after")
+    def _something_to_do(self) -> Config:
+        if not self.logical and not self.physical:
+            raise ValueError("logical is off and physical is not configured: nothing to back up")
+        return self
+
+    @property
+    def kinds(self) -> list[str]:
+        """The kinds of backup this config takes."""
+        return ["logical"] * self.logical + ["physical"] * bool(self.physical)
+
+    def retention_for(self, kind: str) -> RetentionConfig:
+        if kind == "physical":
+            return (self.physical or PhysicalConfig()).retention
+        return self.retention
 
 
 def expand_env(value: object) -> object:
@@ -200,6 +400,10 @@ def _register_secrets(cfg: Config) -> None:
     secrets.register_env(cfg.source.password_env)
     if cfg.restore_test:
         secrets.register_env(cfg.restore_test.password_env)
+    if cfg.remote:
+        secrets.register_env(cfg.remote.access_key_env)
+        secrets.register_env(cfg.remote.secret_key_env)
+        secrets.register_env(cfg.remote.session_token_env)
     if alerts.email:
         secrets.register_env(alerts.email.password_env)
     if alerts.slack:

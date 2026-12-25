@@ -2,8 +2,10 @@ import json
 
 import pytest
 
+from pgguard.backup import dump_filenames
 from pgguard.lock import LockBusy, StorageLock
 from pgguard.manifest import Run, find_run, list_runs, sha256_file
+from pgguard.pgtools import archive_table_names
 from pgguard.restore_test import scratch_name
 from pgguard.secrets import mask
 
@@ -37,15 +39,18 @@ def test_list_runs_ignores_strangers_and_handles_broken_manifests(storage):
     (storage / "2026-12-03T000000Z.partial").mkdir()
     runs = list_runs(storage)
     assert [r.run_id for r in runs] == ["2026-12-01T000000Z", "2026-12-02T000000Z"]
-    assert all(r.status == "failed" for r in runs)
+    assert all(r.status == "unreadable" for r in runs)
     assert len(list_runs(storage, include_partial=True)) == 3
-    assert find_run(storage, None) is None
+    assert find_run(runs, None) is None
 
 
 def test_run_save_roundtrip(storage):
     path = storage / "2026-12-01T000000Z"
     path.mkdir()
-    run = Run(path=path, data={"status": "ok", "files": [{"size": 5}, {"size": 7}]})
+    run = Run(
+        path=path,
+        data={"status": "ok", "files": [{"name": "a", "size": 5}, {"name": "b", "size": 7}]},
+    )
     run.save()
     again = Run.load(path)
     assert again.ok and again.size_bytes == 12
@@ -54,7 +59,39 @@ def test_run_save_roundtrip(storage):
 
 def test_scratch_name_is_safe_and_short():
     name = scratch_name("My-Very Long Database Name With Ünicode And More", "2026-12-15T020000Z")
-    assert name.startswith("pgguard_rt_my_very_long_database_name_")
+    assert name.startswith("pgguard_rt_my_very_long_database_na_")
     assert name.endswith("20261215020000")
     assert len(name) <= 63
     assert all(c.isalnum() or c == "_" for c in name)
+
+
+def test_scratch_names_of_similar_databases_differ():
+    run_id = "2026-12-15T020000Z"
+    assert scratch_name("a-b", run_id) != scratch_name("a_b", run_id)
+
+
+@pytest.mark.parametrize("name", ["../x", "/etc/passwd", "..", "a/b", "", "a\\b", None, 5])
+def test_unsafe_names_in_a_manifest_make_it_unreadable(storage, name):
+    path = storage / "2026-12-01T000000Z"
+    path.mkdir()
+    (path / "manifest.json").write_text(json.dumps({"status": "ok", "files": [{"name": name}]}))
+    assert Run.load(path).status == "unreadable"
+
+
+def test_file_names_never_collide():
+    names = dump_filenames(["a/b", "a_b", "A_B", "a b", "shop"])
+    assert len({n.lower() for n in names.values()}) == 5
+    assert names["shop"] == "shop.dump"
+    assert not any("/" in n for n in names.values())
+
+
+def test_table_names_are_found_in_a_dump_listing():
+    toc = (
+        "; Archive created at ...\n"
+        "3456; 0 16385 TABLE DATA public orders postgres\n"
+        "3457; 0 16390 TABLE DATA sales Order Lines some owner\n"
+        "3458; 0 16391 TABLE public orders postgres\n"
+    )
+    found = archive_table_names(toc)
+    assert {"public orders", "sales Order Lines"} <= found
+    assert "public order" not in found

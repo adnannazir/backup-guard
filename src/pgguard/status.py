@@ -1,137 +1,291 @@
-"""Health of the backup set: is there a recent good backup, and did it restore?"""
+"""Health of the backup set: is there a recent good backup, did it restore, is it off-site?"""
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from .config import Config
 from .durations import human_duration, human_size, parse_duration
-from .manifest import LATEST_RESTORE_TEST, Run, from_iso, list_runs, utcnow
-from .retention import is_good
+from .lock import is_locked
+from .manifest import Run, from_iso, is_good, list_runs, load_state, utcnow
+from .retention import CLOCK_TOLERANCE
+
+
+@dataclass
+class KindHealth:
+    """One kind of backup: logical or physical."""
+
+    kind: str
+    runs: list[Run] = field(default_factory=list)
+    last_good: Run | None = None
+    last_run: Run | None = None
+    last_restore_test: dict[str, Any] | None = None
+    remote: dict[str, Any] | None = None
+    last_remote_test: dict[str, Any] | None = None
 
 
 @dataclass
 class Health:
     ok: bool
     problems: list[str] = field(default_factory=list)
-    last_good: Run | None = None
-    last_run: Run | None = None
-    last_restore_test: dict[str, Any] | None = None
     runs: list[Run] = field(default_factory=list)
+    kinds: dict[str, KindHealth] = field(default_factory=dict)
     checked_at: datetime = field(default_factory=utcnow)
+    remote_on: bool = False
+
+    @property
+    def main(self) -> KindHealth:
+        """Logical backups, or physical ones when those are all there is."""
+        return next(iter(self.kinds.values()), KindHealth("logical"))
+
+    @property
+    def last_good(self) -> Run | None:
+        return self.main.last_good
+
+    @property
+    def last_run(self) -> Run | None:
+        return self.main.last_run
+
+    @property
+    def last_restore_test(self) -> dict[str, Any] | None:
+        return self.main.last_restore_test
 
     @property
     def total_size(self) -> int:
         return sum(r.size_bytes for r in self.runs)
 
+    def _ago(self, when: datetime | None) -> str:
+        return f"{human_duration((self.checked_at - when).total_seconds())} ago" if when else "?"
+
+    def _test_line(self, test: dict[str, Any] | None) -> str:
+        if not test:
+            return "never"
+        state = "passed" if test.get("ok") else "FAILED"
+        return (
+            f"{state}, backup {test.get('run_id')}, took "
+            f"{human_duration(test.get('duration_s', 0))}, "
+            f"{self._ago(from_iso(test.get('finished_at')))}"
+        )
+
     def summary_lines(self) -> list[str]:
-        now = self.checked_at
         lines = []
-        if self.last_good:
-            age = human_duration((now - self.last_good.started_at).total_seconds())
-            lines.append(
-                f"Last good backup: {self.last_good.run_id} ({age} ago, "
-                f"{human_size(self.last_good.size_bytes)})"
-            )
-        else:
-            lines.append("Last good backup: none")
-        rt = self.last_restore_test
-        if rt:
-            finished = from_iso(rt.get("finished_at"))
-            age = human_duration((now - finished).total_seconds()) if finished else "?"
-            state = "passed" if rt.get("ok") else "FAILED"
-            lines.append(
-                f"Last restore test: {state}, backup {rt['run_id']}, "
-                f"took {human_duration(rt.get('duration_s', 0))}, {age} ago"
-            )
-        else:
-            lines.append("Last restore test: never")
+        for kind in self.kinds.values():
+            name = "" if kind is self.main else f"{kind.kind} "
+            good = kind.last_good
+            size = f", {human_size(good.size_bytes)}" if good else ""
+            when = f"{good.run_id} ({self._ago(good.started_at)}{size})" if good else "none"
+            lines.append(f"Last good {name}backup: {when}")
+            lines.append(f"Last {name}restore test: {self._test_line(kind.last_restore_test)}")
+            if self.remote_on:
+                copy = kind.remote
+                where = (
+                    f"{copy['run_id']} ({self._ago(from_iso(copy.get('uploaded_at')))}"
+                    f"{', encrypted' if copy.get('encrypted') else ''})"
+                    if copy
+                    else "none"
+                )
+                lines.append(f"Last off-site {name}copy: {where}")
+                if kind.last_remote_test:
+                    tested = self._test_line(kind.last_remote_test)
+                    lines.append(f"Last off-site {name}restore test: {tested}")
         lines.append(f"Backups kept: {len(self.runs)}, {human_size(self.total_size)} in total")
         return lines
 
     def as_dict(self) -> dict[str, Any]:
+        def one(kind: KindHealth) -> dict[str, Any]:
+            return {
+                "last_good_backup": kind.last_good.run_id if kind.last_good else None,
+                "last_run": kind.last_run.run_id if kind.last_run else None,
+                "last_run_status": kind.last_run.status if kind.last_run else None,
+                "last_restore_test": kind.last_restore_test,
+                "last_offsite_copy": kind.remote,
+                "last_offsite_restore_test": kind.last_remote_test,
+            }
+
+        main = one(self.main)
         return {
             "ok": self.ok,
             "problems": self.problems,
             "checked_at": self.checked_at.isoformat(timespec="seconds"),
-            "last_good_backup": self.last_good.run_id if self.last_good else None,
-            "last_run": self.last_run.run_id if self.last_run else None,
-            "last_run_status": self.last_run.status if self.last_run else None,
-            "last_restore_test": self.last_restore_test,
+            **{k: main[k] for k in list(main)[:4]},
             "backups": len(self.runs),
             "total_bytes": self.total_size,
+            "kinds": {name: one(kind) for name, kind in self.kinds.items()},
         }
 
 
-def latest_restore_test(runs: list[Run], storage: Path | None = None) -> dict[str, Any] | None:
-    tests = [r.restore_test for r in runs if r.restore_test]
-    if storage is not None and (storage / LATEST_RESTORE_TEST).is_file():
-        try:
-            tests.append(json.loads((storage / LATEST_RESTORE_TEST).read_text()))
-        except json.JSONDecodeError:
-            pass
-    return max(tests, key=lambda t: t.get("finished_at") or "", default=None)
+def newest_test(*tests: dict[str, Any] | None) -> dict[str, Any] | None:
+    return max((t for t in tests if t), key=lambda t: t.get("finished_at") or "", default=None)
 
 
-def restore_test_due(cfg: Config, runs: list[Run], now: datetime | None = None) -> bool:
-    if not cfg.restore_test or not cfg.restore_test.enabled:
+def _due(last: str | None, every: str, now: datetime) -> bool:
+    # A little slack so a daily cycle that runs a few minutes early still counts.
+    return not last or now - from_iso(last) >= parse_duration(every) * 0.99 - timedelta(minutes=1)
+
+
+def restore_test_due(cfg: Config, kind: KindHealth, now: datetime | None = None) -> bool:
+    options = test_options(cfg, kind.kind)
+    if not options or not options.enabled:
         return False
-    last = latest_restore_test(runs, cfg.backup.storage)
-    if not last or not last.get("finished_at"):
-        return True
-    # A little slack so a daily cycle that runs a few seconds early still tests.
-    every = parse_duration(cfg.restore_test.every) - timedelta(minutes=5)
-    return (now or utcnow()) - from_iso(last["finished_at"]) >= every
+    last = (kind.last_restore_test or {}).get("finished_at")
+    return _due(last, options.every, now or utcnow())
+
+
+def remote_test_due(cfg: Config, kind: KindHealth, now: datetime | None = None) -> bool:
+    if not cfg.remote or not cfg.remote.restore_test_every or not test_options(cfg, kind.kind):
+        return False
+    last = (kind.last_remote_test or {}).get("finished_at")
+    return _due(last, cfg.remote.restore_test_every, now or utcnow())
+
+
+def physical_due(cfg: Config, kind: KindHealth, now: datetime | None = None) -> bool:
+    if not cfg.physical:
+        return False
+    last = kind.last_good.data.get("started_at") if kind.last_good else None
+    return _due(last, cfg.physical.every, now or utcnow())
+
+
+def test_options(cfg: Config, kind: str):
+    if kind == "physical":
+        return cfg.physical.restore_test if cfg.physical else None
+    return cfg.restore_test
+
+
+def stale_limit(cfg: Config, kind: str) -> timedelta:
+    if kind == "physical":
+        return parse_duration(cfg.physical.every) * 1.5 + timedelta(hours=2)
+    return timedelta(hours=cfg.alerts.stale_after_hours)
+
+
+def _kind_health(cfg: Config, kind: str, runs: list[Run]) -> KindHealth:
+    storage, key = cfg.backup.storage, cfg.source.key
+    mine = [r for r in runs if r.type == kind and r.status != "unreadable"]
+    good = [r for r in mine if is_good(r)]
+    return KindHealth(
+        kind=kind,
+        runs=mine,
+        last_run=mine[-1] if mine else None,
+        last_good=good[-1] if good else None,
+        last_restore_test=newest_test(
+            *(r.restore_test for r in mine), load_state(storage, key, f"restore-test.{kind}")
+        ),
+        remote=load_state(storage, key, f"remote.{kind}") if cfg.remote else None,
+        last_remote_test=load_state(storage, key, f"restore-test.offsite-{kind}")
+        if cfg.remote
+        else None,
+    )
+
+
+def _kind_problems(cfg: Config, health: KindHealth, now: datetime) -> list[str]:
+    kind = health.kind
+    name = "" if kind == "logical" else f"{kind} "
+    problems = []
+    limit = stale_limit(cfg, kind)
+    limit_text = human_duration(limit.total_seconds())
+
+    def age(when: datetime) -> str:
+        return human_duration((now - when).total_seconds())
+
+    good = health.last_good
+    if not good:
+        problems.append(f"no good {name}backup exists")
+    elif now - good.started_at > limit:
+        problems.append(
+            f"newest good {name}backup is {age(good.started_at)} old (limit {limit_text})"
+        )
+
+    if health.last_run and not is_good(health.last_run):
+        run = health.last_run
+        verify = run.data.get("verify") or {}
+        reasons = run.data.get("errors") or verify.get("problems") or [run.status]
+        problems.append(
+            f"newest {name}run {run.run_id} is not good: {'; '.join(dict.fromkeys(reasons[:2]))}"
+        )
+    for run in health.runs:
+        if run is not health.last_run and run.ok and not is_good(run):
+            why = (run.data["verify"].get("problems") or ["failed verification"])[0]
+            problems.append(f"{name}run {run.run_id} failed verification: {why}")
+
+    options = test_options(cfg, kind)
+    if options and options.enabled:
+        test_limit = parse_duration(options.every) * 1.5 + timedelta(hours=1)
+        test = health.last_restore_test
+        if test is None:
+            if good and now - health.runs[0].started_at > test_limit:
+                problems.append(f"no {name}restore test has ever run")
+        else:
+            if not test.get("ok"):
+                problems.append(f"last {name}restore test (backup {test.get('run_id')}) failed")
+            finished = from_iso(test.get("finished_at"))
+            if finished and now - finished > test_limit:
+                problems.append(f"last {name}restore test was {age(finished)} ago")
+
+    if cfg.remote:
+        copy = health.remote
+        started = from_iso(copy.get("backup_started_at")) if copy else None
+        if good and started is None:
+            if now - health.runs[0].started_at > timedelta(hours=2):
+                problems.append(f"no {name}backup has been copied off-site")
+        elif started and now - started > limit:
+            problems.append(f"newest off-site {name}copy is {age(started)} old")
+        test = health.last_remote_test
+        if test and not test.get("ok"):
+            problems.append(f"last off-site {name}restore test ({test.get('run_id')}) failed")
+        if test and cfg.remote.restore_test_every:
+            finished = from_iso(test.get("finished_at"))
+            allowed = parse_duration(cfg.remote.restore_test_every) * 1.5 + timedelta(hours=1)
+            if finished and now - finished > allowed:
+                problems.append(f"last off-site {name}restore test was {age(finished)} ago")
+    return problems
+
+
+def _vanished_databases(cfg: Config, runs: list[Run]) -> list[str]:
+    """With `databases: all`, a database that disappears is worth one alert."""
+    good = [r for r in runs if is_good(r) and r.type == "logical"]
+    if cfg.source.databases != "all" or len(good) < 2:
+        return []
+    gone = set(good[-2].data.get("databases", [])) - set(good[-1].data.get("databases", []))
+    gone -= set(cfg.source.exclude)
+    if not gone:
+        return []
+    return [
+        f"in backup {good[-2].run_id} but not in {good[-1].run_id}: database "
+        f"{', '.join(sorted(gone))}"
+    ]
+
+
+def mark_missing_files(runs: list[Run]) -> None:
+    """Treat runs with missing or short files as damaged, without writing that down."""
+    for run in runs:
+        if is_good(run) and (problems := run.quick_problems()):
+            run.data["verify"] = {"ok": False, "problems": problems}
 
 
 def check_health(cfg: Config, now: datetime | None = None) -> Health:
     now = now or utcnow()
-    runs = list_runs(cfg.backup.storage)
-    good = [r for r in runs if is_good(r)]
-    health = Health(ok=True, runs=runs, checked_at=now)
-    health.last_run = runs[-1] if runs else None
-    health.last_good = good[-1] if good else None
-    health.last_restore_test = latest_restore_test(runs, cfg.backup.storage)
-    stale_after = timedelta(hours=cfg.alerts.stale_after_hours)
+    storage = cfg.backup.storage
+    everything = list_runs(storage, include_partial=True, source_key=cfg.source.key)
+    runs = [r for r in everything if r.status != "partial"]
+    mark_missing_files(runs)
+    health = Health(ok=True, runs=runs, checked_at=now, remote_on=bool(cfg.remote))
+    for kind in cfg.kinds:
+        health.kinds[kind] = _kind_health(cfg, kind, runs)
+        health.problems += _kind_problems(cfg, health.kinds[kind], now)
 
-    if not health.last_good:
-        health.problems.append("no good backup exists")
-    elif now - health.last_good.started_at > stale_after:
-        age = human_duration((now - health.last_good.started_at).total_seconds())
-        health.problems.append(
-            f"newest good backup is {age} old (limit {cfg.alerts.stale_after_hours:g}h)"
-        )
-
-    if health.last_run and not is_good(health.last_run):
-        detail = "; ".join(health.last_run.data.get("errors", [])[:2]) or health.last_run.status
-        verify = health.last_run.data.get("verify") or {}
-        if verify and not verify.get("ok"):
-            detail = "; ".join(verify.get("problems", [])[:2])
-        health.problems.append(f"newest run {health.last_run.run_id} is not good: {detail}")
-
+    health.problems += _vanished_databases(cfg, runs)
     for run in runs:
-        verify = run.data.get("verify") or {}
-        if run is not health.last_run and verify and not verify.get("ok"):
-            health.problems.append(f"run {run.run_id} failed verification")
-
-    if cfg.restore_test and cfg.restore_test.enabled:
-        rt = health.last_restore_test
-        limit = parse_duration(cfg.restore_test.every) * 1.5 + timedelta(hours=1)
-        if rt is None:
-            if health.last_good and now - health.runs[0].started_at > limit:
-                health.problems.append("no restore test has ever run")
-        else:
-            if not rt.get("ok"):
-                health.problems.append(f"last restore test (backup {rt['run_id']}) failed")
-            finished = from_iso(rt.get("finished_at"))
-            if finished and now - finished > limit:
-                health.problems.append(
-                    f"last restore test was {human_duration((now - finished).total_seconds())} ago"
-                )
+        if run.status == "unreadable":
+            health.problems.append(f"run {run.run_id}: {'; '.join(run.data['errors'])}")
+        elif run.started_at > now + CLOCK_TOLERANCE:
+            health.problems.append(
+                f"run {run.run_id} is dated in the future; check the clock, then delete the run"
+            )
+    newest = runs[-1].run_id if runs else ""
+    crashed = [r for r in everything if r.status == "partial" and r.run_id > newest]
+    if crashed and not is_locked(storage):
+        health.problems.append(f"run {crashed[-1].run_id} was interrupted before it finished")
 
     health.ok = not health.problems
     return health
