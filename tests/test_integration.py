@@ -357,7 +357,7 @@ def test_cli_full_cycle(tmp_path, source, scratch, shop):
 
     output = invoke(path, "run")
     assert "restored and checked" in output
-    assert (tmp_path / "report" / "index.html").read_text().count("Healthy") == 1
+    assert (tmp_path / "report" / "index.html").read_text().count("✓ Healthy") == 1
     assert "pgguard_healthy" in (tmp_path / "pgguard.prom").read_text()
     assert json.loads(invoke(path, "status", "--json"))["ok"] is True
 

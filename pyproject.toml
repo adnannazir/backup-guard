@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pgbackup-guard"
-version = "0.1.0"
+version = "0.2.0"
 description = "PostgreSQL backups that prove they can be restored: scheduled pg_dump, checksums, restore tests, safe retention and alerts."
 readme = "README.md"
 requires-python = ">=3.10"
