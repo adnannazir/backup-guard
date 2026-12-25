@@ -18,7 +18,14 @@ docker compose exec -T backup-guard sh -c \
   "printf 'this is not a backup' | dd of=/var/lib/backup-guard/backups/$newest/$file bs=1 seek=4096 conv=notrunc 2>/dev/null"
 
 echo "Running backup-guard verify:"
-guard verify "$newest" || true
+for _ in $(seq 60); do
+  said=$(guard verify "$newest" 2>&1) || true
+  case $said in
+    *"another backup-guard run"*) sleep 2 ;;      # the scheduled run has to finish first
+    *) break ;;
+  esac
+done
+echo "$said"
 guard report >/dev/null
 echo
 echo "Alert email:  http://localhost:8025"
