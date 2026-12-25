@@ -107,7 +107,7 @@ def test_backup_verify_and_start_the_copy(tmp_path, source, tablespaced):
 @integration
 @pytest.mark.parametrize("compress", [0, 6])
 def test_restore_cluster_command(tmp_path, source, tablespaced, compress):
-    cfg = physical_config(tmp_path, tablespaced, compress=compress)
+    cfg = physical_config(tmp_path, tablespaced, compress=compress, max_rate="100M")
     path = write_config(tmp_path, cfg)
     invoke(path, "backup", "--type", "physical")
     run = list_runs(tmp_path / "backups")[0]

@@ -90,6 +90,16 @@ def test_backup_verify_restore(tmp_path, source, scratch, shop):
     assert scratch.databases() == before  # the copy is gone
 
 
+@pytest.mark.parametrize("method", [0, "zstd:3", "lz4"])
+def test_compression_methods(tmp_path, source, scratch, shop, method):
+    if method and source.connect().info.server_version < 160000:
+        pytest.skip("needs pg_dump 16")
+    cfg = make_config(tmp_path, source, scratch, backup={"compress": method})
+    run = run_backup(cfg)
+    assert run.ok, run.data["errors"]
+    assert run_restore_test(cfg, run)["ok"]
+
+
 def test_files_are_private(tmp_path, source, scratch, shop):
     run = run_backup(make_config(tmp_path, source, scratch))
     assert stat.S_IMODE(run.path.parent.stat().st_mode) == 0o700

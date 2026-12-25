@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import urllib.error
 import urllib.request
@@ -282,3 +283,22 @@ def test_scheduler_survives_a_broken_health_check(tmp_path, storage):
     crashes = [c.args[1] for c in s.call_args_list if c.args[1].kind == "cycle"]
     assert calls.cycles == 3 and len(crashes) == 3
     assert "boom" in crashes[0].details[0]
+
+
+def test_prune_looks_at_the_files_and_not_only_at_the_manifest(tmp_path, storage):
+    now = datetime.now(timezone.utc)
+    old = make_run(storage, now - timedelta(days=1))
+    new = make_run(storage, now)
+    (new.path / "app.dump").unlink()
+    retention = "retention: {daily: 1, weekly: 0, monthly: 0}"
+    result = run_cli(write(tmp_path, storage, retention), "prune")
+    assert "pruning paused" in result.output and old.path.exists()
+
+
+def test_everything_written_is_private_from_the_start(tmp_path, storage):
+    before = os.umask(0o022)
+    try:
+        run_cli(write(tmp_path, storage), "status")
+        assert os.umask(0o022) == 0o077
+    finally:
+        os.umask(before)
