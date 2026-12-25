@@ -21,8 +21,8 @@ this repository, not in a public issue.
   copies are not encrypted: use an encrypted disk if someone could take it.
 - For Oracle, each export exists for a short time as a file on the database server, where everyone
   who may read the directory object can read it. It is deleted afterwards, also when a backup fails.
-- WAL holds every change to every row, passwords of roles as hashes included. It is protected like the
-  backups, here and off-site.
+- WAL and binary logs hold every change to every row, and password hashes of accounts. They are
+  protected like the backups, here and off-site.
 - The HTML report, `status.json` and the metrics file are readable for every user. They contain
   names of databases, tables and servers, sizes, and error messages, but no rows.
 - `globals.sql` has no password hashes unless you ask for them. For MySQL, MariaDB and Oracle, the accounts

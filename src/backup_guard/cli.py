@@ -20,9 +20,12 @@ from zoneinfo import ZoneInfo
 
 import click
 
-from . import __version__
+from . import __version__, mysql_recovery
 from .alerts import Event, channels, notify
 from .backup import BackupError
+from .binlog import BinlogError, Position
+from .binlog import covered_until as binlog_covered_until
+from .binlog_replay import Goal as ServerGoal
 from .config import Config, ConfigError, load_config
 from .crypto import CryptoError, generate_key
 from .cycle import (
@@ -38,6 +41,7 @@ from .cycle import (
     do_restore_test,
     do_wal_prune,
     locked,
+    log_name,
     publish,
 )
 from .doctor import examine
@@ -46,17 +50,17 @@ from .engine import Finding, engine_for
 from .lock import LockBusy
 from .manifest import Run, find_run, is_good, list_runs, utcnow
 from .metrics import render_metrics, serve
+from .receiver import receiver_for, receiving
 from .recovery import Goal, choose_run, parse_moment
-from .remote import RemoteError, RemoteStore, fetch_wal
+from .remote import RemoteError, RemoteStore, fetch_binlog, fetch_wal
 from .report import render_text, write_report
-from .restore import RestoreError, plan_recovery, restore_cluster, restore_logical
+from .restore import RestoreError, plan_recovery, refuse_bad, restore_cluster, restore_logical
 from .retention import delete_run
 from .secrets import MaskFilter, mask
 from .status import check_health
 from .tools import ToolError
 from .verify import verify_run
 from .wal import WalError, covered_until, parse_lsn
-from .wal_receiver import WalReceiver, receiving
 
 log = logging.getLogger("backup_guard")
 
@@ -304,6 +308,15 @@ def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
     sys.exit(EXIT_OK if ok else EXIT_FAILED)
 
 
+def _need_log(cfg: Config, wal: bool, binlog: bool) -> None:
+    if wal and binlog:
+        raise click.UsageError("--wal is for PostgreSQL, --binlog for MySQL and MariaDB")
+    if wal and cfg.wal is None:
+        _fail("physical.wal is not configured", EXIT_CONFIG)
+    if binlog and cfg.binlog is None:
+        _fail("binlog is not configured", EXIT_CONFIG)
+
+
 # --------------------------------------------------------------------------- restore test
 
 
@@ -311,21 +324,25 @@ def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
 @click.argument("run_id", required=False)
 @kind_option
 @click.option("--remote", is_flag=True, help="Fetch the off-site copy and test that.")
-@click.option("--wal", is_flag=True, help="Recover to an exact moment and compare the data.")
+@click.option("--wal", is_flag=True, help="PostgreSQL: recover to an exact moment and compare.")
+@click.option("--binlog", is_flag=True, help="The same for MySQL and MariaDB.")
 @pass_ctx
-def restore_test(ctx: Ctx, run_id: str | None, kind: str | None, remote: bool, wal: bool) -> None:
+def restore_test(
+    ctx: Ctx, run_id: str | None, kind: str | None, remote: bool, wal: bool, binlog: bool
+) -> None:
     """Restore a backup (default: newest good one) in a scratch place and check it.
 
-    With --wal: note what the server holds at this moment, recover a copy of the newest physical
-    backup to exactly there with the WAL received since, and compare every table.
+    With --wal or --binlog: note what the server holds at this moment, recover a copy of the newest
+    backup to exactly there with what was received since, and compare every table.
     """
     cfg = ctx.cfg
-    if wal:
-        if remote or kind == "logical":
-            raise click.UsageError("--wal works with local physical backups")
-        if cfg.wal is None:
-            _fail("physical.wal is not configured", EXIT_CONFIG)
-        kind = "physical"
+    exact = wal or binlog
+    if exact:
+        _need_log(cfg, wal, binlog)
+        wanted = "physical" if wal else "logical"
+        if remote or kind not in (None, wanted):
+            raise click.UsageError(f"--{'wal' if wal else 'binlog'} needs local {wanted} backups")
+        kind = wanted
     if run_id and not kind:
         kind = next((r.type for r in _runs(cfg) if r.run_id == run_id), None)
     kind = _kind(cfg, kind)
@@ -333,7 +350,7 @@ def restore_test(ctx: Ctx, run_id: str | None, kind: str | None, remote: bool, w
         _fail("restore_test is not configured", EXIT_CONFIG)
 
     def work() -> Event:
-        if wal:
+        if exact:
             return do_recovery_test(cfg, run_id)
         if remote:
             return do_remote_test(cfg, kind, run_id)
@@ -547,6 +564,93 @@ def _goal(
         raise click.UsageError(str(exc)) from exc
 
 
+@main.command("restore-server")
+@click.argument("run_id", required=False)
+@click.option(
+    "--to", "server", required=True, help="An empty server: 'host=... port=... user=...'."
+)
+@click.option("--to-time", metavar="TIME", help="Recover to '2026-12-25 14:05:00+01:00'.")
+@click.option("--to-position", metavar="FILE:POS", help="Recover to a position in the binary log.")
+@click.option("--to-latest", is_flag=True, help="Recover everything that has been received.")
+@click.option("-d", "--database", "databases", multiple=True, help="Only this one; repeatable.")
+@click.option("--password-env", help="Variable that holds the server's password.")
+@click.option(
+    "--binlog-dir",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    help="Folder with the binary log (default: the folder `binlog` next to the backup).",
+)
+@from_option
+@force_option
+@pass_ctx
+def restore_server_command(
+    ctx: Ctx,
+    run_id: str | None,
+    server: str,
+    to_time: str | None,
+    to_position: str | None,
+    to_latest: bool,
+    databases: tuple[str, ...],
+    password_env: str | None,
+    binlog_dir: Path | None,
+    folder: Path | None,
+    force: bool,
+) -> None:
+    """MySQL and MariaDB: recover all databases to an exact moment, on an EMPTY server.
+
+    Loads a backup and replays the binary log that `receive-binlog` or `schedule` has received.
+    Databases keep their names, so the server must not have any yet, and is never the original one.
+    Without RUN_ID, the newest backup from before that moment is taken.
+    """
+    goal = _server_goal(to_time, to_position, to_latest)
+    if run_id or folder:
+        chosen = _choose_run(ctx, run_id, folder, "logical")
+    else:
+        chosen = mysql_recovery.choose_run(_runs(ctx.cfg), goal)
+        if chosen is None:
+            _fail(f"no good backup that knows its position was made before {goal}")
+    try:
+        refuse_bad(chosen, force)
+        engine = engine_for(chosen.data.get("engine"))
+        if engine.name not in ("mysql", "mariadb"):
+            _fail(f"{chosen.run_id} is a {engine.title} backup; use restore or restore-cluster")
+        endpoint = engine.target(server, password_env)
+        archive = mysql_recovery.find_archive(chosen, binlog_dir)
+        covered = None if folder else binlog_covered_until(ctx.cfg)
+        click.echo(f"looking for {goal} in the binary log after backup {chosen.run_id}")
+        plan = mysql_recovery.make_plan(chosen, archive, goal, list(databases), covered)
+        for line in plan.lines:
+            click.echo(f"✓ {line}")
+        lines = mysql_recovery.restore_server(
+            plan, endpoint, step=lambda text: click.echo(f"✓ {text}")
+        )
+    except (RestoreError, ToolError, BinlogError, OSError) as exc:
+        _fail(str(exc))
+    for line in lines:
+        click.echo(f"✓ {line}")
+    click.echo(
+        "\nBefore you use this server:\n"
+        "  1. Accounts and rights are not recovered. globals.sql of the backup has them.\n"
+        "  2. Nothing of this is in the server's own binary log: attach no replicas yet, and make\n"
+        "     a new backup first."
+    )
+
+
+def _server_goal(to_time: str | None, to_position: str | None, to_latest: bool) -> ServerGoal:
+    if sum(map(bool, (to_time, to_position, to_latest))) != 1:
+        raise click.UsageError("choose one of --to-time, --to-position and --to-latest")
+    try:
+        if to_time:
+            return ServerGoal(time=parse_moment(to_time))
+        if to_position:
+            file, _, offset = to_position.rpartition(":")
+            if not offset.isdigit():
+                raise ValueError(f"not a position: {to_position!r}; write binlog.000012:4711")
+            return ServerGoal(position=Position.of(file, int(offset)))
+    except (ValueError, BinlogError) as exc:
+        raise click.UsageError(str(exc)) from exc
+    return ServerGoal()
+
+
 # --------------------------------------------------------------------------- off-site
 
 
@@ -580,6 +684,7 @@ def push(ctx: Ctx, run_id: str | None) -> None:
     help="File with the age or SSH secret key.",
 )
 @click.option("--wal", is_flag=True, help="Also the WAL after it, for restore-cluster --to-...")
+@click.option("--binlog", is_flag=True, help="Also the binary log, for restore-server.")
 @kind_option
 @pass_ctx
 def fetch(
@@ -588,12 +693,13 @@ def fetch(
     output: Path,
     identity: Path | None,
     wal: bool,
+    binlog: bool,
     kind: str | None,
 ) -> None:
     """Download an off-site backup (default: the newest), decrypt it and verify it."""
     if wal and kind == "logical":
         raise click.UsageError("WAL goes with physical backups")
-    kind = "physical" if wal else kind
+    kind = "physical" if wal else "logical" if binlog else kind
     cfg = ctx.cfg
     try:
         store = RemoteStore(cfg)
@@ -608,11 +714,15 @@ def fetch(
         fetched = store.fetch(found.run_id, output, identity)
         if wal:
             count, folder = fetch_wal(cfg, fetched, identity)
-    except (RemoteError, CryptoError, WalError, OSError) as exc:
+        if binlog:
+            count, folder = fetch_binlog(cfg, fetched, identity)
+    except (RemoteError, CryptoError, WalError, BinlogError, OSError) as exc:
         _fail(str(exc))
     click.echo(f"fetched and verified {fetched.run_id} in {fetched.path}")
     if wal:
         click.echo(f"fetched and verified {count} WAL file(s) in {folder}")
+    if binlog:
+        click.echo(f"fetched and verified {count} piece(s) of binary log in {folder}")
 
 
 @main.command()
@@ -652,14 +762,14 @@ def prune(ctx: Ctx, dry_run: bool, remote: bool) -> None:
             do_remote_prune(cfg, dry_run=dry_run) if remote else do_prune(cfg, dry_run)
         )
         segments = 0
-        if cfg.physical and not paused:
+        if (cfg.physical or cfg.binlog) and not paused:
             clean = do_remote_wal_prune if remote else do_wal_prune
             segments, wal_errors = clean(cfg, dry_run)
             errors = [*errors, *wal_errors]
     verb = "would delete" if dry_run else "deleted"
     click.echo(f"{verb} {len(deleted)} backup(s)" + (f": {', '.join(deleted)}" if deleted else ""))
     if segments:
-        click.echo(f"{verb} {segments} WAL file(s)")
+        click.echo(f"{verb} {segments} {log_name(cfg)}")
     if paused:
         click.echo(f"pruning paused: {paused}")
     if errors:
@@ -780,7 +890,7 @@ def doctor(ctx: Ctx, send_test_alert: bool) -> None:
     sys.exit(EXIT_OK if all(ok for ok, _ in results) else EXIT_FAILED)
 
 
-# --------------------------------------------------------------------------- receive-wal
+# --------------------------------------------------------------------------- receiving
 
 
 @main.command("receive-wal")
@@ -791,12 +901,24 @@ def receive_wal(ctx: Ctx) -> None:
     Run this as a service when `run` is started by cron. `check` reports when it falls behind.
     """
     cfg = ctx.cfg
-    if cfg.wal is None:
-        _fail("physical.wal is not configured", EXIT_CONFIG)
+    _need_log(cfg, wal=True, binlog=False)
+    _receive(cfg)
+
+
+@main.command("receive-binlog")
+@pass_ctx
+def receive_binlog(ctx: Ctx) -> None:
+    """The same for the binary log of MySQL and MariaDB."""
+    cfg = ctx.cfg
+    _need_log(cfg, wal=False, binlog=True)
+    _receive(cfg)
+
+
+def _receive(cfg: Config) -> None:
     stop = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())
-    WalReceiver(cfg).run(stop)
+    receiver_for(cfg).run(stop)
 
 
 # --------------------------------------------------------------------------- schedule

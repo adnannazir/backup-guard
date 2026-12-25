@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.0
+
+**Recovery to an exact moment** for MySQL and MariaDB. Configs work as before; `binlog: {}` turns it on.
+
+### Added
+
+- `backup-guard receive-binlog`, and `schedule` by itself, receive the binary log all the time as a
+  replica does, compare each event with its checksum, and copy the log off-site. The archive holds the
+  server's own files, byte for byte. No `mysqlbinlog` is needed. See
+  [MySQL and MariaDB: recovery to an exact moment](docs/mysql-point-in-time.md).
+- `restore-server --to-time`, `--to-position` and `--to-latest` recover all databases, or some of them,
+  on an empty server. The log is read first, so a moment that cannot be reached, and anything that cannot
+  be replayed, is reported before a server is touched.
+- A weekly recovery test on the scratch server: everything is recovered to one exact position, and every
+  table is compared with what the server held there. `restore-test --binlog` does it now.
+- `fetch --binlog` brings the log back from off-site storage.
+- `status`, `check`, `doctor`, the report and the metrics cover the binary log as they cover WAL.
+
+### Changed
+
+- The `mysql` extra also installs `zstandard` on Python before 3.14, to read compressed transactions.
+
 ## 0.5.0
 
 **Recovery to an exact moment** for PostgreSQL. Configs work as before; `physical.wal: {}` turns it on.

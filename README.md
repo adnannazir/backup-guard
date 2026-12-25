@@ -68,9 +68,9 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 | --- | --- |
 | **Database dumps** | One for each database, with the database's own program: `pg_dump`, `mysqldump`, `mariadb-dump` or, for the schemas of Oracle, Data Pump. Users and their rights are saved as well |
 | **Whole-cluster copies** | PostgreSQL only: `pg_basebackup` with the WAL it needs, for fast recovery of everything at once |
-| **Recovery to an exact moment** | PostgreSQL only: receives the WAL all the time, and brings the server back as it was at any second since a cluster copy. [How](docs/point-in-time.md) |
+| **Recovery to an exact moment** | Receives the WAL of PostgreSQL, or the binary log of MySQL and MariaDB, all the time, and brings the server back as it was at any second since a backup. How: [PostgreSQL](docs/point-in-time.md), [MySQL and MariaDB](docs/mysql-point-in-time.md) |
 | **Verify** | SHA-256 of every file; each dump must be readable to its end; every file of a cluster copy must match PostgreSQL's own `backup_manifest`. Kept backups are read again every week |
-| **Restore test** | Dumps are restored into a scratch server: every table, exact row counts of the very same dump, indexes, constraints, views, stored code, and your own SQL checks. Cluster copies are started in isolation, opened, and checked page by page. For the WAL, a copy is recovered to one exact position and every table compared with what the server held there |
+| **Restore test** | Dumps are restored into a scratch server: every table, exact row counts of the very same dump, indexes, constraints, views, stored code, and your own SQL checks. Cluster copies are started in isolation, opened, and checked page by page. For the WAL and the binary log, a copy is recovered to one exact position and every table compared with what the server held there |
 | **Off-site copy** | Any S3-compatible storage. Encrypted before it leaves with a public key, so the secret key does not have to be on the backup server. The off-site copy can be restore-tested too |
 | **Retention** | Daily, weekly and monthly, separately for dumps, cluster copies and off-site copies |
 | **Restore** | One command for a database or a cluster, always into something new. It never overwrites |
@@ -139,6 +139,7 @@ restore_test:
 physical:                           # optional: copies of the whole cluster
   every: 1w
   wal: {}                           # optional: recovery to any moment
+                                    # (for MySQL and MariaDB: `binlog: {}` instead of `physical`)
 
 remote:                             # optional: off-site copies
   bucket: my-backups
@@ -204,10 +205,11 @@ more servers, use one config file each.
 | `backup-guard list [--remote]` | The backups here, or off-site |
 | `backup-guard backup [--type physical]` | One backup now |
 | `backup-guard verify [RUN] [--all] [--remote]` | Read the files again and compare checksums |
-| `backup-guard restore-test [RUN] [--remote] [--wal]` | Restore in a scratch place and check, now |
+| `backup-guard restore-test [RUN] [--remote] [--wal] [--binlog]` | Restore in a scratch place and check, now |
 | `backup-guard restore [RUN] -d DB --to SERVER` | Restore one database into a new one |
 | `backup-guard restore-cluster [RUN] -D FOLDER` | Unpack a cluster copy, ready to start (PostgreSQL). `--to-time`, `--to-name`, `--to-lsn` or `--to-latest` go on to a later moment |
-| `backup-guard receive-wal` | Receive WAL all the time, for recovery to any moment. `schedule` does it by itself |
+| `backup-guard restore-server [RUN] --to SERVER` | MySQL and MariaDB: recover all databases on an empty server, with `--to-time`, `--to-position` or `--to-latest` |
+| `backup-guard receive-wal`, `backup-guard receive-binlog` | Receive the log of the server all the time, for recovery to any moment. `schedule` does it by itself |
 | `backup-guard push`, `backup-guard fetch [RUN] -o FOLDER` | Copy to, or bring back from, off-site storage |
 | `backup-guard keygen -o FILE` | Make a key pair for encryption |
 | `backup-guard prune [--dry-run] [--remote]` | Apply the retention rules |
@@ -237,6 +239,7 @@ CREATE USER backup_user@'%' IDENTIFIED BY '...';
 GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON *.* TO backup_user@'%';
 ```
 
+[Recovery to an exact moment](docs/mysql-point-in-time.md#turning-it-on) needs two or three more.
 With less than that, MySQL would leave triggers, events or procedures out of the dump without a word.
 backup-guard checks the rights before each dump and stops with an error instead.
 
@@ -245,17 +248,16 @@ on their way. [The statements are here](docs/oracle.md#the-backup-user).
 
 ## Good to know
 
-- **What is lost in a disaster:** for PostgreSQL with `physical.wal`, usually less than a second.
-  Without it, and for the other databases, everything since the last backup: redo and binary logs are
-  not archived. If you need that, use
-  [Percona XtraBackup](https://docs.percona.com/percona-xtrabackup/) or mariadb-backup with the
-  binary logs for MySQL and MariaDB, and RMAN for Oracle.
+- **What is lost in a disaster:** for PostgreSQL with `physical.wal`, and for MySQL and
+  MariaDB with `binlog`, usually less than a second. Without them, and for Oracle, everything since the
+  last backup. If you need more for Oracle, use RMAN.
 - **For very large databases** there are better tools: [pgBackRest](https://pgbackrest.org),
   [Barman](https://pgbarman.org) and [WAL-G](https://github.com/wal-g/wal-g) for PostgreSQL work in
   parallel and copy only what has changed. backup-guard can still run beside them as an independent,
   tested copy.
 - **MySQL, MariaDB and Oracle are backed up with dumps only.** Loading a large dump takes much longer than
-  copying files back. The time of the last restore test tells you how long. There are
+  copying files back, as [Percona XtraBackup](https://docs.percona.com/percona-xtrabackup/),
+  mariadb-backup and RMAN do. The time of the last restore test tells you how long. There are
   [a few more things to know](docs/mysql.md), for example about MyISAM tables and FLOAT columns, and
   [some for Oracle](docs/oracle.md#good-to-know).
 - **Passwords of database users** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
@@ -268,7 +270,8 @@ on their way. [The statements are here](docs/oracle.md#the-backup-user).
 - [Configuration](docs/configuration.md): every option
 - [MySQL and MariaDB](docs/mysql.md): versions, rights, the scratch server, limits
 - [Oracle Database](docs/oracle.md): versions, rights, how the files travel, limits, RMAN
-- [Recovery to an exact moment](docs/point-in-time.md): PostgreSQL and its WAL
+- Recovery to an exact moment: [PostgreSQL](docs/point-in-time.md),
+  [MySQL and MariaDB](docs/mysql-point-in-time.md)
 - [Restoring](docs/restore.md): what to do when you need a backup, with and without this tool
 - [How it works](docs/how-it-works.md): files, safety rules, what each test proves
 - [Monitoring](docs/monitoring.md): metrics and Prometheus alert rules
@@ -277,7 +280,6 @@ on their way. [The statements are here](docs/oracle.md#the-backup-user).
 
 ## Roadmap
 
-- Point-in-time recovery for MySQL and MariaDB, from binary logs
 - Whole-server copies for MySQL and MariaDB
 - Incremental physical backups (PostgreSQL 17 and newer)
 - Encryption of the local copies

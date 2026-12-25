@@ -36,7 +36,7 @@ class RestoreError(Exception):
     """The restore could not be done, or finished with errors."""
 
 
-def _refuse_bad(run: Run, force: bool) -> None:
+def refuse_bad(run: Run, force: bool) -> None:
     if is_good(run) or force:
         return
     verify = run.data.get("verify") or {}
@@ -56,7 +56,7 @@ def restore_logical(
 ) -> list[str]:
     """Restore one database under a new name. Returns what was checked, for the user."""
     engine = engine_for(run.data.get("engine"))
-    _refuse_bad(run, force)
+    refuse_bad(run, force)
     if jobs > 1 and not engine.parallel_restore:
         raise RestoreError(f"--jobs works for PostgreSQL only; this is a {engine.title} backup")
     dumps = {f["database"]: f for f in run.files if f.get("kind") == "dump"}
@@ -159,7 +159,7 @@ def restore_cluster(
 
     With a plan, PostgreSQL goes on to the chosen moment when it starts.
     """
-    _refuse_bad(run, force)
+    refuse_bad(run, force)
     if run.type != "physical":
         raise RestoreError(f"backup {run.run_id} is a logical one; use `backup-guard restore`")
     oids = sorted(tablespace_oid(e) for e in run.files if e.get("kind") == "tablespace")

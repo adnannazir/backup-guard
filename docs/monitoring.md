@@ -39,6 +39,7 @@ Every metric has a `server` label (`alerts.label`, or host and port). Where it a
 | `wal_complete`, `recovery_window_start_timestamp_seconds` | 1 if there is no hole in the WAL after the newest physical backup; the earliest moment to recover to |
 | `last_recovery_test_success`, `..._timestamp_seconds`, `..._duration_seconds` | The last recovery to an exact moment |
 | `wal_archive_bytes`, `wal_last_offsite_timestamp_seconds` | Size of the WAL kept here; when WAL was last copied off-site |
+| `binlog_received_timestamp_seconds`, `binlog_behind_bytes`, `binlog_complete`, `binlog_archive_bytes`, `binlog_last_offsite_timestamp_seconds` | The same for the binary log of MySQL and MariaDB, with `binlog` |
 | `info{version=..., engine=...}` | Version of backup-guard, kind of server |
 
 Ready-made alert rules are in [examples/prometheus/alerts.yml](../examples/prometheus/alerts.yml).

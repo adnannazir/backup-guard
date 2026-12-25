@@ -14,9 +14,13 @@ tag=backup-guard-test:$(echo "$client" | tr -c 'a-z0-9.\n' '-')
 net=backup-guard-test-$$
 password=test-only-password
 
+tools=$(mktemp -d)
+
 cleanup() {
   docker rm -fv "$net-source" "$net-scratch" "$net-s3" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
+  rm -f "$tools/mariadb-binlog"
+  rmdir "$tools"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
@@ -33,7 +37,11 @@ start() {
 start source --log-bin=binlog --server-id=1
 case $server in
   mysql*) start scratch --skip-log-bin ;;
-  *) start scratch ;;
+  *)
+    start scratch
+    # For the test of recovery by hand. The images of MySQL do not have this program.
+    docker cp "$net-source:/usr/bin/mariadb-binlog" "$tools/" >/dev/null
+    ;;
 esac
 
 # For the off-site copies
@@ -41,13 +49,14 @@ docker run -d --name "$net-s3" --network "$net" --network-alias s3 \
   -v "$PWD/demo/s3.demo.json:/etc/s3.json:ro" chrislusf/seaweedfs:latest \
   server -s3 -s3.config=/etc/s3.json -dir=/data >/dev/null
 
-docker run --rm --network "$net" -v "$PWD:/src:ro" -w /tmp --user 0 --entrypoint sh \
+docker run --rm --network "$net" -v "$PWD:/src:ro" -v "$tools:/tools:ro" -w /tmp --user 0 --entrypoint sh \
   -e PYTHONPATH=/src/src -e PYTHONDONTWRITEBYTECODE=1 \
   -e BACKUP_GUARD_TEST_MYSQL_SOURCE="host=source user=root password=$password" \
   -e BACKUP_GUARD_TEST_MYSQL_SCRATCH="host=scratch user=root password=$password" \
   -e BACKUP_GUARD_TEST_S3_ENDPOINT=http://s3:8333 \
   -e BACKUP_GUARD_TEST_S3_KEY=demo-access-key -e BACKUP_GUARD_TEST_S3_SECRET=demo-secret-key \
   "$tag" -c '
+    export PATH="$PATH:/tools"
     /opt/backup-guard/bin/pip install -q --disable-pip-version-check --root-user-action=ignore \
       pytest pytest-xdist
     python3 /src/tests/mysql_servers.py
@@ -59,5 +68,12 @@ for _ in range(60):
         break
     except OSError:
         time.sleep(1)"
-    exec python3 -m pytest -p no:cacheprovider -c /src/pyproject.toml --rootdir /src \
-      -n auto -rs /src/tests/test_mysql.py "$@"' sh "$@"
+    run() { python3 -m pytest -p no:cacheprovider -c /src/pyproject.toml --rootdir /src -rs "$@"; }
+    result=0
+    run -n auto /src/tests/test_mysql.py "$@" || result=$?
+    # These need the servers for themselves, so they run alone, one after the other.
+    run /src/tests/test_binlog_servers.py "$@" || second=$?
+    # 5 means that -k chose none of the tests in that file.
+    for code in "$result" "${second:-0}"; do
+      case $code in 0 | 5) ;; *) exit "$code" ;; esac
+    done' sh "$@"

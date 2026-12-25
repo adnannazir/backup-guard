@@ -9,7 +9,7 @@ from .config import Config, ConfigError
 from .crypto import CryptoError, is_exposed, load_identities, parse_recipients
 from .engine import Finding, engine_for
 from .remote import RemoteError, RemoteStore
-from .restore_test import scratch_server
+from .restore_test import RestoreTestError, scratch_server
 from .secrets import mask
 
 
@@ -53,9 +53,29 @@ def _scratch(cfg: Config) -> list[Finding]:
         if version < source_version:
             older = f"the scratch server ({text}) is older than the source ({source_text})"
             found.append((False, f"{older}; restores may fail"))
-        return found + engine.scratch_findings(source, target)
+        found += engine.scratch_findings(source, target)
+        if cfg.binlog and cfg.recovery_test_every:
+            found += _room_for_recovery(cfg)
+        return found
     except Exception as exc:
         return [(False, mask(str(exc)).strip())]
+
+
+def _room_for_recovery(cfg: Config) -> list[Finding]:
+    """The recovery test uses the original names of the databases."""
+    from .mysql_moment import user_databases
+    from .mysql_recovery import MARKER
+    from .mysql_recovery_test import scratch_for_recovery
+
+    try:
+        with scratch_for_recovery(cfg, engine_for(cfg.source.engine)).connect() as conn:
+            there = [name for name in user_databases(conn) if name != MARKER]
+    except RestoreTestError as exc:
+        return [(False, str(exc))]
+    if there:
+        text = f"the scratch server has databases of its own ({', '.join(there[:3])})"
+        return [(False, f"{text}, so recovery to an exact moment cannot be tested there")]
+    return [(True, "the scratch server is free for the test of recovery to an exact moment")]
 
 
 def _remote(cfg: Config) -> list[Finding]:

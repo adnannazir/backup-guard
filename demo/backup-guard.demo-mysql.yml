@@ -33,6 +33,9 @@ restore_test:
       database: shop
       sql: select count(*) = 0 from products where price < 0
 
+# Receive every change, and prove that the databases can be brought to one exact moment.
+binlog: {restore_test_every: 10m}
+
 alerts:
   label: demo-shop-mysql
   email:

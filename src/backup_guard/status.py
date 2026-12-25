@@ -6,10 +6,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from . import binlog
 from .config import Config
 from .durations import human_duration, human_size, parse_duration
 from .lock import is_locked
 from .manifest import Run, from_iso, is_good, iso, list_runs, load_state, utcnow
+from .mysql_recovery import consistent_at as mysql_consistent_at
 from .recovery import consistent_at
 from .retention import CLOCK_TOLERANCE
 from .wal import (
@@ -38,8 +40,10 @@ class KindHealth:
 
 @dataclass
 class WalHealth:
-    """The WAL that is received between physical backups, for recovery to any moment."""
+    """What is received between backups for recovery to any moment: WAL, or a binary log."""
 
+    title: str = "WAL"
+    kind: str = "physical"  # the backups that it goes on from
     since: datetime | None = None  # recovery is possible from this moment on
     until: datetime | None = None  # up to here everything has arrived, by the server's clock
     seen_at: datetime | None = None  # when that was, by ours
@@ -50,6 +54,10 @@ class WalHealth:
     offsite_at: datetime | None = None
     offsite_error: str | None = None
     last_test: dict[str, Any] | None = None
+
+    @property
+    def key(self) -> str:
+        return "wal" if self.title == "WAL" else "binlog"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -142,12 +150,12 @@ class Health:
             until = f"until {wal.missing}" if wal.missing else f"until {self._ago(wal.seen_at)}"
             window = f"from {wal.since:%Y-%m-%d %H:%M} UTC {until}"
         lines = [
-            f"Recovery to any moment: {window}, {human_size(wal.size_bytes)} of WAL",
+            f"Recovery to any moment: {window}, {human_size(wal.size_bytes)} of {wal.title}",
             f"Last recovery test: {self._test_line(wal.last_test)}",
         ]
         if self.remote_on:
             when = self._ago(wal.offsite_at) if wal.offsite_at else "never"
-            lines.append(f"Last off-site copy of WAL: {when}")
+            lines.append(f"Last off-site copy of {wal.title}: {when}")
         return lines
 
     def as_dict(self) -> dict[str, Any]:
@@ -170,7 +178,7 @@ class Health:
             "backups": len(self.runs),
             "total_bytes": self.total_size,
             "kinds": {name: one(kind) for name, kind in self.kinds.items()},
-            **({"wal": self.wal.as_dict()} if self.wal else {}),
+            **({self.wal.key: self.wal.as_dict()} if self.wal else {}),
         }
 
 
@@ -203,9 +211,9 @@ def remote_test_due(cfg: Config, kind: KindHealth, now: datetime | None = None) 
 
 
 def recovery_test_due(cfg: Config, health: Health, now: datetime | None = None) -> bool:
-    if not cfg.wal or not cfg.wal.restore_test_every or not cfg.physical.restore_test.enabled:
+    if not cfg.recovery_test_every:
         return False
-    return _test_due(health.wal.last_test, cfg.wal.restore_test_every, now)
+    return _test_due(health.wal.last_test, cfg.recovery_test_every, now)
 
 
 def physical_due(
@@ -352,28 +360,96 @@ def _wal_health(cfg: Config, physical: KindHealth, cluster: str | None) -> WalHe
     return health
 
 
+def _binlog_health(cfg: Config, logical: KindHealth) -> WalHealth:
+    storage, key = cfg.backup.storage, cfg.source.key
+    state = binlog.receiver_state(storage, key) or {}
+    health = WalHealth(
+        title="binary log",
+        kind="logical",
+        until=from_iso(state.get("covered_until")),
+        seen_at=from_iso(state.get("covered_seen_at")),
+        behind_bytes=state.get("behind_bytes"),
+        error=state.get("error"),
+        offsite_at=from_iso(state.get("offsite_at")),
+        offsite_error=state.get("offsite_error"),
+        last_test=load_state(storage, key, binlog.MOMENT_TEST),
+    )
+    if not state.get("server"):
+        return health
+    folder = binlog.archive_folder(storage, state["server"])
+    health.size_bytes = binlog.bytes_on_disk(folder)
+    every = binlog.all_series(folder)
+    good = [r for r in logical.runs if is_good(r)]
+    if not every or not good:
+        return health
+    newest = every[-1]
+    for run in reversed(good):
+        mark = binlog.run_mark(run)
+        series = binlog.find_series(folder, mark) if mark else None
+        if run is good[-1]:
+            health.missing = _binlog_hole(state, mark, binlog.unplaced(run), series, newest)
+            if health.missing:
+                break
+        if series is None or series.name != newest.name or series.hole(mark.position):
+            break
+        if binlog.unplaced(run):
+            break
+        health.since = mysql_consistent_at(run)
+    return health
+
+
+def _binlog_hole(
+    state: dict[str, Any],
+    mark: binlog.Mark | None,
+    without: list[str],
+    series: binlog.Series | None,
+    newest: binlog.Series,
+) -> str | None:
+    """Why the log does not go on from the newest backup, in a few words."""
+    if mark is None:
+        return "its beginning: the backup does not know its position"
+    if without:
+        return f"its beginning: {without[0]} was dumped without its position"
+    if series is None:
+        return str(mark.position)
+    if series.name != newest.name:
+        return str(binlog.Position(series.last.number, series.last.end, series.last.file))
+    if hole := series.hole(mark.position):
+        return hole
+    if text := state.get("statement_at"):  # nothing after it can be replayed
+        file, _, offset = text.rpartition(":")
+        at = binlog.Position.of(file, int(offset))
+        seen = from_iso(state.get("statement_seen_at"))
+        if mark.position <= at and seen.timestamp() >= mark.created:
+            return f"{text}, where a statement changed rows (binlog_format was not ROW)"
+    return None
+
+
 def _wal_problems(cfg: Config, health: WalHealth, physical: KindHealth, now: datetime) -> list[str]:
     problems = []
-    limit = parse_duration(cfg.wal.max_lag)
+    title = health.title
+    command = "receive-wal" if cfg.wal else "receive-binlog"
+    limit = parse_duration(cfg.log.max_lag)
     limit_text = human_duration(limit.total_seconds())
     why = f": {health.error}" if health.error else ""
     if health.seen_at is None:
-        hint = why or "; run `backup-guard receive-wal` or `schedule`"
-        problems.append(f"no WAL has been received yet{hint}")
+        hint = why or f"; run `backup-guard {command}` or `schedule`"
+        problems.append(f"no {title} has been received yet{hint}")
     elif now - health.seen_at > limit:
         age = human_duration((now - health.seen_at).total_seconds())
-        problems.append(f"WAL was last complete {age} ago (limit {limit_text}){why}")
+        problems.append(f"{title} was last complete {age} ago (limit {limit_text}){why}")
+    name = "physical " if health.kind == "physical" else ""
     if health.missing and physical.last_good:
         problems.append(
-            f"WAL after physical backup {physical.last_good.run_id} has a hole at {health.missing};"
-            " recovery ends there until there is a new physical backup"
+            f"{title} after {name}backup {physical.last_good.run_id} has a hole at "
+            f"{health.missing}; recovery ends there until there is a new {name}backup"
         )
     if health.offsite_error and (
         health.offsite_at is None or now - health.offsite_at > max(limit, timedelta(hours=1))
     ):
-        problems.append(f"WAL is not copied off-site: {health.offsite_error}")
-    test, every = health.last_test, cfg.wal.restore_test_every
-    if every and cfg.physical.restore_test.enabled and test:
+        problems.append(f"{title} is not copied off-site: {health.offsite_error}")
+    test, every = health.last_test, cfg.recovery_test_every
+    if every and test:
         if not test.get("ok"):
             problems.append(f"last recovery test (backup {test.get('run_id')}) failed")
         finished = from_iso(test.get("finished_at"))
@@ -427,6 +503,10 @@ def check_health(cfg: Config, now: datetime | None = None) -> Health:
         cluster = (receiver_state(storage, cfg.source.key) or {}).get("system_identifier")
         health.wal = _wal_health(cfg, physical, cluster)
         health.problems += _wal_problems(cfg, health.wal, physical, now)
+    elif cfg.binlog:
+        logical = health.kinds["logical"]
+        health.wal = _binlog_health(cfg, logical)
+        health.problems += _wal_problems(cfg, health.wal, logical, now)
 
     health.problems += _vanished_databases(cfg, runs)
     for run in runs:

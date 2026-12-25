@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "backup-guard"
-version = "0.5.0"
+version = "0.6.0"
 description = "PostgreSQL, MySQL, MariaDB and Oracle backups that prove they can be restored: restore tests, safe retention, encrypted S3 copies and alerts."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -32,7 +32,7 @@ dependencies = [
 [project.optional-dependencies]
 s3 = ["boto3>=1.36"]
 encryption = ["pyrage>=1.2"]
-mysql = ["PyMySQL[rsa]>=1.1"]
+mysql = ["PyMySQL[rsa]>=1.1", "zstandard>=0.22; python_version < '3.14'"]
 oracle = ["oracledb>=3.0"]
 all = ["backup-guard[s3,encryption,mysql,oracle]"]
 dev = ["backup-guard[all]", "pytest>=8", "pytest-xdist>=3", "ruff>=0.5"]
@@ -55,6 +55,7 @@ testpaths = ["tests"]
 markers = [
   "integration: starts real PostgreSQL servers (see tests/clusters.py)",
   "mysql: needs two MySQL or MariaDB servers (see tests/mysql_servers.py)",
+  "too_new: for client programs that are newer than the server",
   "oracle: needs two Oracle databases (see tests/oracle_servers.py)",
 ]
 

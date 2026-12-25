@@ -72,6 +72,10 @@ class Engine(ABC):
     def check_client(self, server_version: tuple[int, ...]) -> int | str:
         """The version of the dump program. Raises ToolError when it does not fit the server."""
 
+    def begin_run(self, server: Any, cfg: Config) -> dict[str, Any]:
+        """Before anything else is read: facts about the whole run, for its manifest."""
+        return {}
+
     @abstractmethod
     def databases(self, server: Any, exclude: list[str]) -> list[str]: ...
 

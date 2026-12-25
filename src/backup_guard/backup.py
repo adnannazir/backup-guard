@@ -159,6 +159,7 @@ def run_backup(cfg: Config) -> Run:
         raise BackupError(f"cannot connect to {source.describe()}: {mask(str(exc))}") from exc
     try:
         client = engine.check_client(version)
+        facts = engine.begin_run(source, cfg)
         if cfg.source.databases == "all":
             databases = engine.databases(source, cfg.source.exclude)
         else:
@@ -177,6 +178,7 @@ def run_backup(cfg: Config) -> Run:
             "server_version": version_text,
             "client_version": client,
             "databases": databases,
+            **facts,
         },
     )
     log.info("backup %s: %d database(s) from %s", run.run_id, len(databases), source.describe())

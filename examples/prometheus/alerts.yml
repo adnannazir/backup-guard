@@ -46,6 +46,15 @@ groups:
         annotations:
           summary: "{{ $labels.server }} cannot be recovered to the present moment"
 
+      - alert: MysqlBinlogNotReceived
+        expr: |
+          time() - backup_guard_binlog_received_timestamp_seconds > 30 * 60
+            or backup_guard_binlog_complete == 0
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.server }} cannot be recovered to the present moment"
+
       - alert: PostgresBackupDiskFilling
         expr: |
           backup_guard_storage_free_bytes

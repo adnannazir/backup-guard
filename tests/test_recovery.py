@@ -21,6 +21,7 @@ from backup_guard.crypto import generate_key
 from backup_guard.cycle import do_cycle, do_push, do_remote_wal_prune, do_restore_test
 from backup_guard.manifest import from_iso, list_runs, load_state, save_state, utcnow
 from backup_guard.physical import run_physical_backup
+from backup_guard.receiver import AnotherReceiver
 from backup_guard.recovery_test import run_recovery_test
 from backup_guard.remote import RemoteStore, WalStore
 from backup_guard.report import render_html
@@ -29,7 +30,6 @@ from backup_guard.status import check_health, physical_due
 from backup_guard.verify import verify_run
 from backup_guard.wal import (
     Archive,
-    WalError,
     archive_folder,
     backup_end,
     chain_after,
@@ -299,7 +299,7 @@ def test_a_new_tablespace_is_never_replayed_into_use(server, tmp_path, monkeypat
         assert not (tmp_path / "new").exists()
         new, _ = recovered(it, tmp_path, "--to-time", before.isoformat())
         with started(new) as copy:
-            assert ask(server, copy, "select count(*) from work")[0] >= 0
+            assert ask(server, copy, "select count(*) from pg_class")[0] > 0
         assert files == {p: p.stat().st_mtime_ns for p in place.rglob("*")}
     finally:
         with server.connect() as conn:
@@ -430,7 +430,7 @@ def test_a_receiver_that_was_killed(own, server, tmp_path):
         assert len(chain.files) >= 4 and not chain.missing
         # A second one for the same archive keeps out of the way.
         third = WalReceiver(cfg)
-        with pytest.raises(WalError, match="another process is receiving"):
+        with pytest.raises(AnotherReceiver, match="another process is receiving"):
             third._receive(threading.Event())
     finally:
         second.terminate()

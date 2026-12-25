@@ -2,8 +2,8 @@
 
 ## The cycle
 
-`backup-guard run` does this, one run at a time per storage folder. When WAL is received and the
-[recovery test](point-in-time.md#how-it-is-checked) is due, that comes first.
+`backup-guard run` does this, one run at a time per storage folder. When WAL or a binary log is
+received and the [recovery test](point-in-time.md#how-it-is-checked) is due, that comes first.
 
 1. **Back up.** Each database is dumped into a `.partial` folder. Rows are counted in the same
    snapshot that `pg_dump` uses, while the output of `mysqldump` passes by, or by Data Pump itself,
@@ -33,6 +33,9 @@
   wal/7360000000000000000/     WAL of one cluster, named after its system identifier
     000000010000000000000005.gz
     incoming/                  what is being received, by pg_receivewal
+  binlog/7b0f3a52-.../         binary log of one MySQL or MariaDB server
+    20261215T013000Z/          one unbroken run of it
+      binlog.000012.000000000004.gz
   state/                       latest restore test and off-site copy, per server
 ```
 
@@ -56,7 +59,7 @@ counted separately. On top of that:
 | A backup fails a later check | Reported. It does not take the place of a good one, but stays as long as it would have stayed undamaged, because part of it may be the only copy of something |
 | The manifest cannot be read | Reported, never deleted automatically |
 | Files of a kept backup are missing | Counts as damaged, whatever the manifest says |
-| WAL from after the start of the oldest physical backup that is still there | Never deleted, whatever state that backup is in |
+| WAL or binary log from after the start of the oldest backup that needs it and is still there | Never deleted, whatever state that backup is in |
 | Off-site copies | Deleted only when there is no problem at all, here or off-site |
 
 A deletion renames the folder first, so an interrupted one cannot leave something that looks like
@@ -92,6 +95,9 @@ This needs the server programs of the same major version, and free space for the
 **The WAL** gets a test of its own: a copy is recovered to one exact position, and every table must
 have the rows that it had on the server at that position. See
 [Recovery to an exact moment](point-in-time.md#how-it-is-checked).
+
+**The binary log** of MySQL and MariaDB is tested in the same way, on the scratch server. See
+[MySQL and MariaDB: recovery to an exact moment](mysql-point-in-time.md#how-it-is-checked).
 
 **What no test proves:** that the data was right before the backup. Use SQL checks for facts you
 know about your data, such as "the newest order is less than a day old".

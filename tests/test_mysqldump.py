@@ -11,7 +11,7 @@ from backup_guard.mysql import (
     _without_password,
     missing_rights,
 )
-from backup_guard.mysqldump import DumpScanner, Rewriter, count_rows
+from backup_guard.mysqldump import DumpScanner, Rewriter, count_rows, only_views
 from backup_guard.tools import ToolError
 
 
@@ -238,9 +238,8 @@ def test_reading_the_errors_of_the_client():
     engine, views = MySQL(), {7: "v_cross", 9: "v_on_it", 11: "v_bad"}
     cross = "ERROR 1146 (42S02) at line 7: Table 'crm.people' doesn't exist\n"
     on_it = "ERROR 1356 (HY000) at line 9: View 'copy.v_cross' references invalid table(s)\n"
-    loaded = engine._judge(cross + on_it, "copy", views, scratch=True)
-    assert loaded.left_out == {"views": 2} and "v_cross, v_on_it" in loaded.note
-    assert engine._judge("", "copy", views, scratch=True).left_out == {}
+    assert engine._judge(cross + on_it, "copy", views, lenient=True) == ["v_cross", "v_on_it"]
+    assert engine._judge("", "copy", views, lenient=True) == []
     for text, wanted in (
         (cross + "ERROR 1054 (42S22) at line 11: Unknown column 'x' in 'field list'\n", "column"),
         ("ERROR 1062 (23000) at line 3: Duplicate entry '1'\n", "line 3: Duplicate"),
@@ -249,6 +248,34 @@ def test_reading_the_errors_of_the_client():
         (cross + "ERROR 2013 (HY000): Lost connection\n", "Lost connection"),
     ):
         with pytest.raises(ToolError, match=wanted):
-            engine._judge(text, "copy", views, scratch=True)
+            engine._judge(text, "copy", views, lenient=True)
     with pytest.raises(ToolError, match="crm.people"):  # a real restore says everything
-        engine._judge(cross, "copy", views, scratch=False)
+        engine._judge(cross, "copy", views, lenient=False)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"-- CHANGE MASTER TO MASTER_LOG_FILE='binlog.000012', MASTER_LOG_POS=4711;\n",
+        b"-- CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='binlog.000012', SOURCE_LOG_POS=4711;\n",
+    ],
+)
+def test_the_position_of_a_dump(line):
+    scanner = DumpScanner()
+    for text in (b"-- some comment\n", line, b"CREATE TABLE `t` (\n", line.replace(b"12", b"13")):
+        scanner.feed(text)
+    assert scanner.position == ("binlog.000012", 4711)
+
+
+def test_only_the_views_that_are_wanted():
+    dump = [
+        b"CREATE TABLE `t` (\n",
+        b"-- Final view structure for view `a`\n",
+        b"/*!50001 VIEW `a` AS select 1 */;\n",
+        b"-- Final view structure for view `b``c`\n",
+        b"/*!50001 VIEW `b``c` AS select 1 */;\n",
+        b"/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;\n",
+        b"/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;\n",
+    ]
+    assert list(only_views(dump, ["b`c"])) == [dump[4]]
+    assert list(only_views(dump, ["a"])) == [dump[2]]

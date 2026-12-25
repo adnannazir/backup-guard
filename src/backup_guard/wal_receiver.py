@@ -11,16 +11,12 @@ receiving starts anew, with a hole that the next physical backup closes.
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import signal
 import subprocess
 import tempfile
 import threading
 import time
-import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO, Any
@@ -32,7 +28,7 @@ from .backup import BackupError, prepare_storage
 from .config import Config
 from .crypto import CryptoError
 from .durations import parse_duration
-from .manifest import iso, save_state, utcnow
+from .manifest import iso, utcnow
 from .pgtools import (
     Endpoint,
     identify_system,
@@ -40,15 +36,13 @@ from .pgtools import (
     source_endpoint,
     tool_major_version,
 )
+from .receiver import MEASURE_EVERY, Receiver, receiver_lock
 from .remote import RemoteError, WalStore
 from .secrets import mask
 from .tools import ToolError, find_tool
 from .wal import INCOMING, RECEIVER_STATE, WalError, archive_folder, parse_lsn, seal, set_aside
 
 log = logging.getLogger(__name__)
-
-MEASURE_EVERY = 5.0
-LONGEST_PAUSE = 60.0
 
 # What the server says when it cannot go on from where the archive ends, now or ever.
 _NO_WAY_ON = (
@@ -60,77 +54,22 @@ _NO_WAY_ON = (
 )
 
 
-class AnotherReceiver(WalError):
-    """Someone else is receiving into this archive."""
+class WalReceiver(Receiver):
+    title = "WAL"
+    state_name = RECEIVER_STATE
+    expected = (WalError, ToolError, BackupError, psycopg.Error, OSError)
 
-
-@contextmanager
-def _receiver_lock(folder: Path) -> Iterator[str]:
-    """Hold the archive. Gives the name that this archive has on the server.
-
-    Whoever holds the lock and finds that name there knows that it is a receiver of its own that
-    was left over, also when it ran in another container.
-    """
-    with (folder / ".receiver.lock").open("a+") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise AnotherReceiver(f"another process is receiving WAL into {folder}") from None
-        fh.seek(0)
-        if not (name := fh.read().strip()):
-            name = uuid.uuid4().hex[:12]
-            fh.write(name)
-            fh.flush()
-        yield f"backup-guard wal {name}"
-
-
-class WalReceiver:
     def __init__(self, cfg: Config) -> None:
         if cfg.wal is None:
             raise WalError("physical.wal is not configured")
-        self.cfg = cfg
+        super().__init__(cfg)
         self.wal = cfg.wal
-        self.storage = cfg.backup.storage
         self.app_name = "backup-guard wal"
         self.source = source_endpoint(cfg.source)
-        self.state: dict[str, Any] = {"slot": self.wal.slot, "error": None}
+        self.state["slot"] = self.wal.slot
         self._pending: tuple[datetime, datetime, int] | None = None
         self._offsite: WalStore | None = None
         self._offsite_next = 0.0
-
-    # -- the outer loop
-
-    def run(self, stop: threading.Event) -> None:
-        """Receive until told to stop. Every error is written down and tried again."""
-        pause = 1.0
-        while not stop.is_set():
-            began = time.monotonic()
-            try:
-                self._receive(stop)
-                error = None
-            except AnotherReceiver as exc:
-                log.warning("WAL: %s; trying again in a minute", exc)
-                stop.wait(LONGEST_PAUSE)
-                continue
-            except (WalError, ToolError, BackupError, psycopg.Error, OSError) as exc:
-                error = mask(str(exc)).strip()
-            except Exception as exc:  # this must go on, whatever happens
-                log.exception("WAL receiver")
-                error = mask(f"{type(exc).__name__}: {exc}")
-            if error and not stop.is_set():
-                log.error("WAL: %s", error)
-                self._save(error=error[-600:])
-            if time.monotonic() - began > LONGEST_PAUSE:
-                pause = 1.0
-            stop.wait(pause)
-            pause = min(pause * 2, LONGEST_PAUSE)
-
-    def _save(self, **news: object) -> None:
-        self.state.update(news, updated_at=iso(utcnow()))
-        try:
-            save_state(self.storage, self.cfg.source.key, RECEIVER_STATE, self.state)
-        except OSError as exc:  # a full disk: `check` will notice that the state gets old
-            log.error("WAL: cannot write the state: %s", exc)
 
     # -- one connection
 
@@ -145,7 +84,8 @@ class WalReceiver:
         system_id, timeline = identify_system(self.source)
         folder = archive_folder(self.storage, system_id)
         (folder / INCOMING).mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _receiver_lock(folder) as self.app_name:
+        with receiver_lock(folder) as name:
+            self.app_name = f"backup-guard wal {name}"
             self.state.update(system_identifier=system_id, timeline=timeline)
             with self.source.connect() as conn:
                 if not self._prepare_slot(conn):
@@ -317,20 +257,3 @@ class WalReceiver:
             self._save(offsite_error=mask(str(exc))[-300:])
             self._offsite = None
             self._offsite_next = time.monotonic() + timedelta(minutes=1).total_seconds()
-
-
-@contextmanager
-def receiving(cfg: Config) -> Iterator[threading.Thread | None]:
-    """Receive in the background, for `schedule`. Nothing happens unless physical.wal is set."""
-    if cfg.wal is None:
-        yield None
-        return
-    stop = threading.Event()
-    receiver = WalReceiver(cfg)
-    thread = threading.Thread(target=receiver.run, args=(stop,), name="wal", daemon=True)
-    thread.start()
-    try:
-        yield thread
-    finally:
-        stop.set()
-        thread.join(timeout=30)

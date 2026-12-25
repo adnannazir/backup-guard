@@ -103,6 +103,19 @@ The user needs the `REPLICATION` attribute, a `replication` line in `pg_hba.conf
 | `offsite_every` | `5m` | With `remote`: how often the unfinished WAL file is copied. Finished ones are copied at once |
 | `restore_test_every` | `1w` | How often `run` recovers a copy to an exact moment and compares the data. `null` turns it off, and so does `physical.restore_test.enabled: false` |
 
+## `binlog` (optional): the binary log of MySQL and MariaDB
+
+Receives the binary log all the time, so you can
+[recover to an exact moment](mysql-point-in-time.md). `binlog: {}` turns it on with the defaults.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `server_id` | made up, and kept | Our number among the replicas of the server. Set it only if you assign these numbers yourself; each has to be different |
+| `compress` | `1` | gzip level, `1` to `9` |
+| `max_lag` | `15m` | A problem is reported when what has been received is older |
+| `offsite_every` | `5m` | With `remote`: how often what is new is copied |
+| `restore_test_every` | `1w` | How often `run` recovers everything to an exact moment on the scratch server and compares the data. `null` turns it off, and so does a missing `restore_test` |
+
 ## `retention`
 
 A backup is kept if it is one of the newest `keep_last` good ones, or the newest good one of one of

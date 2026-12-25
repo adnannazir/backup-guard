@@ -5,20 +5,26 @@ from __future__ import annotations
 import gzip
 import io
 import logging
+import random
 import re
 import shutil
+import threading
 import time
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import IO, Any
 
 from . import mysqltools
+from .binlog import BinlogError, Mark, Position
+from .binlog_stream import created, look_at, mark_here
 from .config import Config, SourceConfig
-from .durations import parse_duration
+from .durations import human_duration, parse_duration
 from .engine import DatabaseExists, Engine, Finding, Loaded, Row
-from .mysqldump import DumpScanner, Rewriter
+from .manifest import iso
+from .mysqldump import DumpScanner, Rewriter, only_views
 from .mysqltools import (
     SYSTEM_DATABASES,
     Endpoint,
@@ -65,6 +71,12 @@ _FLOATS = (
     " join information_schema.tables t using (table_schema, table_name)"
     " where c.data_type = 'float' and t.table_type = 'BASE TABLE' and c.table_schema = %s"
     " order by 1, 2"
+)
+_WITHOUT_KEY = (
+    "select t.table_name from information_schema.tables t where t.table_schema = %s"
+    " and t.table_type = 'BASE TABLE' and not exists (select 1 from"
+    " information_schema.table_constraints c where c.table_schema = t.table_schema"
+    " and c.table_name = t.table_name and c.constraint_type in ('PRIMARY KEY', 'UNIQUE'))"
 )
 _SKIPPED_BY = {
     "--skip-triggers": "triggers",
@@ -288,6 +300,56 @@ def _account_statements(conn: Any, mariadb: bool, passwords: bool) -> Iterator[s
             yield f"ALTER USER {quote(user)}@{quote(host)} DEFAULT ROLE {role}"
 
 
+# ----------------------------------------------------------------------------- read locks
+
+LOCK_WITHIN = 1.0
+LOCK_ATTEMPTS = 30
+
+
+def lock_pause(attempt: int) -> float:
+    """Long enough for the others to go on, and never the same."""
+    return 0.5 + random.random() * min(attempt, 5)  # noqa: S311
+
+
+class LockWatch:
+    """Ends the connection of a dump that waits too long for its read lock."""
+
+    def __init__(self, server: Endpoint) -> None:
+        self.server = server
+        self.stuck = False
+        self._done = threading.Event()
+        self._thread = threading.Thread(target=self._watch, name="lock-watch", daemon=True)
+
+    def __enter__(self) -> LockWatch:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.done()
+        self._thread.join(timeout=30)
+
+    def done(self) -> None:
+        self._done.set()
+
+    def _watch(self) -> None:
+        seen: dict[int, float] = {}
+        try:
+            with self.server.connect() as conn:
+                while not self._done.wait(0.1):
+                    waiting = query(
+                        conn,
+                        "select id from information_schema.processlist where info like 'FLUSH %%'"
+                        " and user = substring_index(user(), '@', 1)",
+                    )
+                    now = time.monotonic()
+                    for (number,) in waiting:
+                        if now - seen.setdefault(number, now) >= LOCK_WITHIN:
+                            self.stuck = True
+                            query(conn, f"kill {int(number)}")
+        except mysql_errors() as exc:  # it had just ended, or the server is gone
+            log.debug("watching the read lock: %s", exc)
+
+
 # ----------------------------------------------------------------------------- the engine
 
 _FUNCTION_REFUSED = (
@@ -308,6 +370,8 @@ class MySQL(Engine):
             "Views and stored code belong to users that may not exist here, or may not use the new "
             "database: run globals.sql first, or use --no-owner"
         )
+        # Where the server was in its binary log when the run began, if that is received.
+        self._mark: Mark | None = None
 
     def source(self, source: SourceConfig) -> Endpoint:
         return mysqltools.source_endpoint(source)
@@ -360,6 +424,46 @@ class MySQL(Engine):
             )
         return text
 
+    def begin_run(self, server: Endpoint, cfg: Config) -> dict[str, Any]:
+        """The position in the binary log from which this backup can go on."""
+        if not cfg.binlog:
+            return {}
+        try:
+            with server.connect() as conn:
+                every = [n for (n,) in query(conn, "show databases")]
+                ignore_case = query(conn, "select @@lower_case_table_names")[0][0] != 0
+                if problem := self._too_new(conn):
+                    raise BinlogError(problem)
+                self._mark = mark_here(cfg.source, conn)
+        except (BinlogError, mysql_errors()) as exc:
+            why = explain(exc) if isinstance(exc, mysql_errors()) else str(exc)
+            log.warning("no recovery to any moment from this backup: %s", why)
+            return {}
+        wanted = cfg.source.databases
+        others = [n for n in every if n not in wanted] if wanted != "all" else cfg.source.exclude
+        return {
+            "binlog": {
+                **self._mark.dump(),
+                "ignore_case": ignore_case,
+                "all_databases": wanted == "all",
+                "left_out": sorted(set(others) - set(SYSTEM_DATABASES)),
+            }
+        }
+
+    def _too_new(self, conn: Any) -> str | None:
+        """MySQL 8.2 has a new word for the position, and its mysqldump knows no other one."""
+        if self.mariadb:
+            return None
+        text = query(conn, "select version()")[0][0]
+        server = tuple(int(n) for n in text.split("-")[0].split(".")[:2])
+        if server >= (8, 2) or program_version(find_program("dump", False), False) < (8, 2):
+            return None
+        return (
+            "this mysqldump is too new to read the position of a MySQL "
+            f"{server[0]}.{server[1]} server in its binary log; "
+            "use the client programs of the server's version"
+        )
+
     def databases(self, server: Endpoint, exclude: list[str]) -> list[str]:
         with server.connect() as conn:
             rows = query(conn, "select schema_name from information_schema.schemata order by 1")
@@ -387,7 +491,7 @@ class MySQL(Engine):
                 "mysql.*; or set backup.include_globals to false"
             ) from exc
 
-    def _dump_command(self, database: str, cfg: Config) -> list[str]:
+    def _dump_command(self, database: str, cfg: Config, position: bool = False) -> list[str]:
         path = find_program("dump", self.mariadb)
         options = [
             "--single-transaction",
@@ -402,6 +506,9 @@ class MySQL(Engine):
             "--default-character-set=utf8mb4",
             "--max-allowed-packet=1G",
         ]
+        if position:
+            newer = not self.mariadb and program_version(path, self.mariadb) >= (8, 4)
+            options.append("--source-data=2" if newer else "--master-data=2")
         if self.mariadb:
             options.append("--max-statement-time=0")
         else:
@@ -440,7 +547,7 @@ class MySQL(Engine):
             tables = list_tables(conn, database)
             before = object_counts(conn, database)
             counted = self._count_source(conn, tables, cfg)
-            scanner = self._write_dump(server, database, out, cfg)
+            scanner, seen = self._write_dump_in_peace(server, database, out, cfg, conn)
             after = object_counts(conn, database)
             now = list_tables(conn, database)
             if before != after or [t[0] for t in tables] != [t[0] for t in now]:
@@ -449,6 +556,8 @@ class MySQL(Engine):
                     "which mysqldump cannot handle; run it again, or set backup.block_ddl"
                 )
             info = self._compare(conn, database, tables, scanner, counted, cfg)
+            if self._mark and (scanner.position or self.mariadb):
+                info["binlog"] = self._dump_mark(scanner, cfg, conn) | {"at": seen}
             charset, collation = query(
                 conn,
                 "select default_character_set_name, default_collation_name"
@@ -497,20 +606,75 @@ class MySQL(Engine):
                 query(conn, f"select 1 from {quote(name)} limit 0")  # noqa: S608
         return counted
 
-    def _write_dump(self, server: Endpoint, database: str, out: Path, cfg: Config) -> DumpScanner:
-        scanner = DumpScanner()
+    def _dump_mark(self, scanner: DumpScanner, cfg: Config, conn: Any) -> dict[str, Any]:
+        if not scanner.position:
+            raise ToolError("the dump does not say its position in the binary log")
+        position = Position.of(*scanner.position)
+        if position.file == self._mark.position.file:
+            began = self._mark.created
+        else:
+            began = created(cfg.source, look_at(conn, cfg.source), position.file)
+        return Mark(self._mark.server, began, position).dump()
+
+    def _write_dump_in_peace(
+        self, server: Endpoint, database: str, out: Path, cfg: Config, conn: Any
+    ) -> tuple[DumpScanner, str | None]:
+        """Write the dump, with its position if the server allows that quickly.
+
+        To know its position, mysqldump stops all writes for an instant. It waits for statements
+        that are running, and new ones wait for it. When a running one needs a row that such a new
+        one would release, everything stands still. So nobody waits longer than a second here, and
+        then it is tried again. A backup without its position is still better than none.
+        """
+        if self.mariadb or not self._mark:
+            return self._write_dump(server, database, out, cfg, conn)
+        for attempt in range(LOCK_ATTEMPTS):
+            with LockWatch(server) as watch:
+                try:
+                    return self._write_dump(server, database, out, cfg, conn, watch)
+                except ToolError:
+                    if not watch.stuck:
+                        raise
+            out.unlink(missing_ok=True)
+            log.debug("  %s: no read lock at attempt %d", database, attempt + 1)
+            time.sleep(lock_pause(attempt))
+        log.warning(
+            "  %s: the server was too busy for a read lock, so this dump does not know its "
+            "position in the binary log",
+            database,
+        )
+        return self._write_dump(server, database, out, cfg, conn, locked=False)
+
+    def _write_dump(
+        self,
+        server: Endpoint,
+        database: str,
+        out: Path,
+        cfg: Config,
+        conn: Any,
+        watch: LockWatch | None = None,
+        locked: bool = True,
+    ) -> tuple[DumpScanner, str | None]:
+        """Returns what is in the dump, and a moment right after its position was read."""
+        scanner, seen = DumpScanner(), None
         timeout = _seconds(cfg.backup.timeout)
-        with program(server, self._dump_command(database, cfg), timeout) as (proc, errors):
+        command = self._dump_command(database, cfg, position=locked and self._mark is not None)
+        with program(server, command, timeout) as (proc, errors):
             with _new_dump(out, int(cfg.backup.compress)) as fh:
                 for line in proc.stdout:
                     fh.write(line)
                     scanner.feed(line)
+                    if scanner.position and seen is None:
+                        now = query(conn, "select utc_timestamp(6)")[0][0]
+                        if watch:
+                            watch.done()
+                        seen = iso(now.replace(tzinfo=timezone.utc) + timedelta(seconds=1))
             proc.wait()
             if proc.returncode == 0 and (said := error_text(errors)):
                 log.warning("%s: %s", self.title, said[-2000:])
         if not scanner.complete:
             raise ToolError("the dump has no end mark, so it is not complete")
-        return scanner
+        return scanner, seen
 
     def _compare(
         self,
@@ -603,8 +767,6 @@ class MySQL(Engine):
         keep_owners: bool = True,
         scratch: bool = False,
     ) -> Loaded:
-        client = find_program("client", self.mariadb)
-        program_version(client, self.mariadb)
         rewriter = Rewriter(
             entry["database"],
             name,
@@ -612,6 +774,49 @@ class MySQL(Engine):
             # The events of a copy must not start to work next to those of the original.
             disable_events=scratch or name != entry["database"],
         )
+        with _open_dump(path) as fh:
+            said = self._feed(server, name, rewriter.lines(fh), timeout, skip_binlog=scratch)
+        without = self._judge(said, name, rewriter.views_at, scratch)
+        if without:
+            listed = ", ".join(without[:5]) + (" ..." if len(without) > 5 else "")
+            return Loaded(
+                note=f"{len(without)} view(s) not tested, they read from other databases: {listed}",
+                left_out={"views": len(without)},
+            )
+        if rewriter.disabled and not scratch:
+            return Loaded(
+                note=f"switched off in this copy: {rewriter.disabled} event(s). "
+                "ALTER EVENT ... ENABLE starts them"
+            )
+        return Loaded()
+
+    def load_original(
+        self, server: Endpoint, name: str, path: Path, timeout: float | None = None
+    ) -> list[str]:
+        """Load a dump as it is. Returns the views that wait for other databases."""
+        rewriter = Rewriter(name, name)
+        with _open_dump(path) as fh:
+            said = self._feed(server, name, rewriter.lines(fh), timeout, skip_binlog=True)
+        return self._judge(said, name, rewriter.views_at, lenient=True)
+
+    def load_views(self, server: Endpoint, name: str, path: Path, views: list[str]) -> list[str]:
+        """Create these views again, from the end of the dump. Returns those that still fail."""
+        rewriter = Rewriter(name, name)
+        with _open_dump(path) as fh:
+            said = self._feed(server, name, rewriter.lines(only_views(fh, views)), None, True)
+        return self._judge(said, name, rewriter.views_at, lenient=True)
+
+    def _feed(
+        self,
+        server: Endpoint,
+        name: str,
+        lines: Iterable[bytes],
+        timeout: float | None,
+        skip_binlog: bool,
+    ) -> str:
+        """Run a dump in a database. Returns the errors that the client printed."""
+        client = find_program("client", self.mariadb)
+        program_version(client, self.mariadb)
         args = [
             client,
             "--default-character-set=utf8mb4",
@@ -619,22 +824,14 @@ class MySQL(Engine):
             "--binary-mode",  # no client commands, such as \! for the shell, from the file
             "--force",  # go on after an error, so that all of them are seen
         ]
-        if scratch and self._can_skip_binlog(server):
+        if skip_binlog and self._can_skip_binlog(server):
             args.append("--init-command=set session sql_log_bin = 0")
         args += ["--", name]
         with program(server, args, timeout, feed=True) as (proc, errors):
-            with _open_dump(path) as fh:
-                proc.stdin.writelines(rewriter.lines(fh))
+            proc.stdin.writelines(lines)
             proc.stdin.close()
             proc.wait()
-            said = error_text(errors)
-        loaded = self._judge(said, name, rewriter.views_at, scratch)
-        if rewriter.disabled and not scratch:
-            loaded.note = (
-                f"switched off in this copy: {rewriter.disabled} event(s). "
-                "ALTER EVENT ... ENABLE starts them"
-            )
-        return loaded
+            return error_text(errors)
 
     def _can_skip_binlog(self, server: Endpoint) -> bool:
         """Test copies don't belong in the binary log of the scratch server."""
@@ -645,8 +842,8 @@ class MySQL(Engine):
         except mysql_errors():
             return False
 
-    def _judge(self, said: str, name: str, views_at: dict[int, str], scratch: bool) -> Loaded:
-        """Sort the client's error messages.
+    def _judge(self, said: str, name: str, views_at: dict[int, str], lenient: bool) -> list[str]:
+        """Sort the client's error messages. Returns the views that need another database.
 
         A view may read from another database, which a scratch server does not have. That is no
         fault of the backup, so a restore test only mentions it. Everything else is an error.
@@ -659,7 +856,7 @@ class MySQL(Engine):
                 continue
             number, line_number, message = match.groups()
             view = views_at.get(int(line_number))
-            if scratch and view and _needs_other_database(int(number), message, name, without):
+            if lenient and view and _needs_other_database(int(number), message, name, without):
                 without.append(view)
             elif number == "1418":
                 errors.append(f"line {line_number}: {_FUNCTION_REFUSED}")
@@ -668,13 +865,7 @@ class MySQL(Engine):
         if errors:
             more = f" (and {len(errors) - 5} more errors)" if len(errors) > 5 else ""
             raise ToolError("; ".join(errors[:5]) + more, said)
-        if not without:
-            return Loaded()
-        listed = ", ".join(without[:5]) + (" ..." if len(without) > 5 else "")
-        return Loaded(
-            note=f"{len(without)} view(s) not tested, they read from other databases: {listed}",
-            left_out={"views": len(without)},
-        )
+        return without
 
     # -- looking into a restored database
 
@@ -750,7 +941,50 @@ class MySQL(Engine):
                 if odd:
                     what = f"{len(odd)} table(s) of {db} are not InnoDB, for example {odd[0]}"
                     found.append((False, f"{what}: they may change while they are saved"))
+            if cfg.binlog:
+                found += self._binlog_findings(cfg, conn, grants, names)
         return found
+
+    def _binlog_findings(
+        self, cfg: Config, conn: Any, grants: list[str], names: list[str]
+    ) -> list[Finding]:
+        rights = self._binlog_rights(grants)
+        if rights:
+            what = f"{cfg.source.user} needs for binlog: {', '.join(rights)} ON *.*"
+            return [(False, what)]
+        seen = look_at(conn, cfg.source)
+        if problem := seen.problem():
+            return [(False, problem)]
+        if problem := self._too_new(conn):
+            return [(False, problem)]
+        found: list[Finding] = [
+            (True, f"the binary log can be received, {len(seen.sizes)} file(s)")
+        ]
+        if seen.keep_seconds and seen.keep_seconds < 86400:
+            text = f"the server deletes its binary log after {human_duration(seen.keep_seconds)}"
+            found.append((False, f"{text}; when this is down for longer, recovery has a hole"))
+        slow = [f"{db}.{table}" for db in names for (table,) in query(conn, _WITHOUT_KEY, db)]
+        if slow:
+            text = f"{len(slow)} table(s) without a primary key, for example {slow[0]}"
+            found.append((True, f"{text}: replaying changes of many rows in them takes long"))
+        if not cfg.recovery_test_every:
+            found.append((True, "recovery to an exact moment is not tested (consider doing it)"))
+        return found
+
+    def _binlog_rights(self, grants: list[str]) -> list[str]:
+        held: set[str] = set()
+        for grant in grants:
+            match = _GRANT.match(grant)
+            if match and match[1] == "GRANT" and match[3] == match[4] == "*":
+                held |= {right.strip() for right in match[2].split(",")}
+        if "ALL PRIVILEGES" in held:
+            return []
+        options = (
+            [{"REPLICATION SLAVE"}, {"BINLOG MONITOR", "REPLICATION CLIENT"}]
+            if self.mariadb
+            else [{"REPLICATION SLAVE"}, {"REPLICATION CLIENT"}, {"RELOAD"}]
+        )
+        return [min(choice) for choice in options if not choice & held]
 
     def scratch_findings(self, source: Endpoint, scratch: Endpoint) -> list[Finding]:
         def settings(server: Endpoint) -> dict[str, int]:

@@ -26,6 +26,7 @@ GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON *.* TO backup_user@'%';
 | `SELECT` on everything | No tables, and no stored procedures and functions |
 | `SHOW VIEW`, `TRIGGER`, `EVENT` | Views fail, and the server silently leaves out triggers and events |
 | `BACKUP_ADMIN` (MySQL) or `RELOAD` (MariaDB) | Only needed for `backup.block_ddl` |
+| `REPLICATION SLAVE`, and `REPLICATION CLIENT` with `RELOAD` (MySQL) or `BINLOG MONITOR` (MariaDB) | Only needed for [recovery to an exact moment](mysql-point-in-time.md) |
 
 backup-guard checks the first two rows before each dump and stops with an error if something is
 missing. `SELECT` on `*.*` includes the accounts in `mysql.*`, which `globals.sql` is made from. For a user
@@ -43,8 +44,11 @@ who may only read some databases, set `backup.include_globals: false`.
 Databases are saved one after the other, so each one is consistent in itself, but two databases of
 the same server are not from the same moment.
 
-Not saved: settings of the server (`my.cnf`), plugins, time zone tables, the position in the binary
-log, and the system databases.
+Not saved: settings of the server (`my.cnf`), plugins, time zone tables and the system databases.
+
+With `binlog` in the config, each dump also knows its position in the binary log, and
+[recovery to any moment](mysql-point-in-time.md) can start from it. That also brings all databases to
+the same moment.
 
 ## The scratch server
 
@@ -111,7 +115,8 @@ mysql -u root -p < globals.sql                       # accounts and rights
 backup-guard restore -d shop --to "host=127.0.0.1 user=root" --password-env MYPW
 ```
 
-Repeat the last line for each database. Then give each account a password again:
+Repeat the last line for each database, or use [restore-server](mysql-point-in-time.md#going-back) if
+you receive the binary log. Then give each account a password again:
 `ALTER USER app@'%' IDENTIFIED BY '...' ACCOUNT UNLOCK;`, unless you saved the password hashes.
 `globals.sql` also lists `root`, but does not change an account that exists already, apart from
 giving it its old rights.

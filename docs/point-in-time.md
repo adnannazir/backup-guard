@@ -1,11 +1,11 @@
-# Recovery to an exact moment
+# PostgreSQL: recovery to an exact moment
 
 A backup from last night does not bring back what was written this morning. PostgreSQL writes every
 change into its WAL (write-ahead log) first. When backup-guard receives the WAL all the time, a physical
 backup and the WAL after it lead to **any moment since that backup**: a minute before the wrong
 `DELETE`, or seconds before the disk died.
 
-This is for PostgreSQL only, and always for the whole server, not for a single database.
+This page is about PostgreSQL. [MySQL and MariaDB](mysql-point-in-time.md) have one of their own. It is always for the whole server, not for a single database.
 
 ## Turning it on
 

@@ -29,6 +29,12 @@ _ENABLED = re.compile(rb" ENABLE DO ")
 _VIEW = re.compile(rb"/\*!50001 VIEW " + _NAME)
 
 
+_POSITION = re.compile(
+    rb"-- CHANGE (?:MASTER|REPLICATION SOURCE) TO (?:MASTER|SOURCE)_LOG_FILE='([^']+)',"
+    rb" (?:MASTER|SOURCE)_LOG_POS=(\d+)"
+)
+
+
 def unquote(name: bytes) -> str:
     return name.replace(b"``", b"`").decode()
 
@@ -49,6 +55,8 @@ class DumpScanner:
 
     rows: dict[str, int] = field(default_factory=dict)
     complete: bool = False
+    # Where the dump is in the binary log, when it was made with --source-data=2.
+    position: tuple[str, int] | None = None
     _inserting: str | None = None
     _in_code: bool = False
 
@@ -68,6 +76,8 @@ class DumpScanner:
             self._in_code = True
         elif line.startswith(b"-- Dump completed"):
             self.complete = True
+        elif not self.position and not self.rows and (match := _POSITION.match(line)):
+            self.position = match[1].decode(), int(match[2])
 
     def _add(self, table: str, values: bytes) -> None:
         self.rows[table] = self.rows.get(table, 0) + count_rows(values)
@@ -108,4 +118,21 @@ class Rewriter:
                 if self.disable_events and line.startswith(_EVENT):
                     line, changed = _ENABLED.subn(b" DISABLE DO ", line, count=1)
                     self.disabled += changed
+            yield line
+
+
+_VIEW_SECTION = re.compile(rb"-- Final view structure for view " + _NAME)
+
+
+def only_views(dump: Iterable[bytes], names: Iterable[str]) -> Iterator[bytes]:
+    """The part of a dump that creates these views, which is at its end."""
+    wanted = set(names)
+    inside = False
+    for line in dump:
+        if line.startswith(b"-- "):
+            match = _VIEW_SECTION.match(line)
+            inside = bool(match and unquote(match[1]) in wanted)
+        elif line.startswith(b"/*!40103 SET TIME_ZONE="):  # the end of the last one
+            inside = False
+        elif inside:
             yield line

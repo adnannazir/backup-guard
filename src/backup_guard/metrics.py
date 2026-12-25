@@ -92,17 +92,19 @@ def _add_kind(page: _Page, kind: KindHealth, labels: dict[str, str]) -> None:
 
 
 def _add_wal(page: _Page, wal: WalHealth, labels: dict[str, str]) -> None:
-    complete = "Up to when all WAL has been received."
-    page.add("wal_received_timestamp_seconds", complete, _stamp(wal.until), **labels)
-    page.add("wal_behind_bytes", "WAL that is not here yet.", wal.behind_bytes, **labels)
-    page.add("wal_archive_bytes", "Size of the WAL kept locally.", wal.size_bytes, **labels)
+    key, title = wal.key, wal.title
+    complete = f"Up to when all {title} has been received."
+    page.add(f"{key}_received_timestamp_seconds", complete, _stamp(wal.until), **labels)
+    page.add(f"{key}_behind_bytes", f"{title} that is not here yet.", wal.behind_bytes, **labels)
+    page.add(f"{key}_archive_bytes", f"Size of the {title} kept here.", wal.size_bytes, **labels)
     start = _stamp(wal.since)
     page.add("recovery_window_start_timestamp_seconds", "Earliest moment.", start, **labels)
-    text = "1 if WAL after the newest physical backup has no hole."
-    page.add("wal_complete", text, not wal.missing, **labels)
+    text = f"1 if {title} after the newest {wal.kind} backup has no hole."
+    page.add(f"{key}_complete", text, not wal.missing, **labels)
     _add_test(page, "last_recovery_test", "recovery test", wal.last_test, **labels)
     when = _stamp(wal.offsite_at)
-    page.add("wal_last_offsite_timestamp_seconds", "Last off-site copy of WAL.", when, **labels)
+    text = f"Last off-site copy of {title}."
+    page.add(f"{key}_last_offsite_timestamp_seconds", text, when, **labels)
 
 
 def render_metrics(cfg: Config, health: Health) -> str:

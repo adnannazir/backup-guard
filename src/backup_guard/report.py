@@ -123,7 +123,7 @@ def _card(health: Health, kind: KindHealth) -> list[dict[str, Any]]:
         )
         if kind.last_remote_test:
             tiles.append(tested(kind.last_remote_test, "Off-site restore test"))
-    if health.wal and kind.kind == "physical":
+    if health.wal and kind.kind == health.wal.kind:
         wal = health.wal
         whole = wal.since and wal.seen_at and not wal.missing
         note = f"from {wal.since:%Y-%m-%d %H:%M}" if wal.since else "not yet"

@@ -1,0 +1,23 @@
+[Unit]
+Description=backup-guard: receive the binary log for recovery to any moment
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=backup-guard
+Environment=BACKUP_GUARD_CONFIG=/etc/backup-guard/backup-guard.yml
+# The same file as for backup-guard.service ; chmod 600
+EnvironmentFile=/etc/backup-guard/env
+ExecStart=/usr/local/bin/backup-guard receive-binlog
+Restart=always
+RestartSec=10
+TimeoutStopSec=60
+
+ProtectSystem=strict
+ReadWritePaths=/var/backups/mysql
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

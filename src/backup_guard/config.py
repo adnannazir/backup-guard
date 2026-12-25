@@ -281,6 +281,26 @@ class WalConfig(_Strict):
     )
 
 
+class BinlogConfig(_Strict):
+    server_id: int | None = Field(
+        default=None,
+        ge=1,
+        lt=2**32,
+        description="Our number among the replicas of the server. Default: made up, and kept.",
+    )
+    compress: int = Field(default=1, ge=1, le=9, description="gzip level.")
+    max_lag: Duration = Field(
+        default="15m", description="Report a problem when the newest received change is older."
+    )
+    offsite_every: Duration = Field(
+        default="5m", description="Copy what is new off-site this often."
+    )
+    restore_test_every: Duration | None = Field(
+        default="1w",
+        description="Recover everything on the scratch server to an exact position and compare it.",
+    )
+
+
 class PhysicalConfig(_Strict):
     every: Duration = "1w"
     compress: int = Field(default=6, ge=0, le=9, description="gzip level, 0 for none.")
@@ -450,6 +470,10 @@ class Config(_Strict):
     physical: PhysicalConfig | None = Field(
         default=None, description="Also take pg_basebackup copies of the whole cluster."
     )
+    binlog: BinlogConfig | None = Field(
+        default=None,
+        description="MySQL and MariaDB: also receive the binary log, to recover to any moment.",
+    )
     remote: RemoteConfig | None = Field(default=None, description="Off-site copy in S3 storage.")
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
@@ -464,6 +488,8 @@ class Config(_Strict):
     @model_validator(mode="after")
     def _options_fit_the_engine(self) -> Config:
         backup = self.backup
+        if self.binlog and self.source.engine not in ("mysql", "mariadb"):
+            raise ValueError("binlog is for MySQL and MariaDB; for PostgreSQL, see physical.wal")
         if self.source.engine == "postgresql":
             if backup.mysqldump_args or backup.block_ddl:
                 raise ValueError(
@@ -483,6 +509,17 @@ class Config(_Strict):
     @property
     def wal(self) -> WalConfig | None:
         return self.physical.wal if self.physical else None
+
+    @property
+    def log(self) -> WalConfig | BinlogConfig | None:
+        """What is received between backups, whatever the server calls it."""
+        return self.wal or self.binlog
+
+    @property
+    def recovery_test_every(self) -> str | None:
+        """How often to test a recovery to an exact moment. None: never."""
+        options = self.physical.restore_test if self.wal else self.restore_test
+        return self.log.restore_test_every if self.log and options and options.enabled else None
 
     @property
     def kinds(self) -> list[str]:

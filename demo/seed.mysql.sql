@@ -2,6 +2,7 @@
 
 CREATE USER backup_user@'%' IDENTIFIED BY 'demo-backup-password';
 GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON *.* TO backup_user@'%';
+GRANT RELOAD, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO backup_user@'%';  -- for binlog
 
 SET SESSION cte_max_recursion_depth = 100000;
 
