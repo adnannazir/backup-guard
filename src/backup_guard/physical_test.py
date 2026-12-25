@@ -24,6 +24,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import psycopg
 from psycopg.conninfo import make_conninfo
 
 from .config import Config, PhysicalTestConfig
@@ -31,15 +32,24 @@ from .durations import human_size, parse_duration
 from .manifest import Run, iso, utcnow
 from .pgtools import Endpoint, lift_limits, list_tables, tool_major_version
 from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
+from .recovery import own_tablespaces
 from .restore_test import RestoreTestError, _check, log_checks, run_sql_checks
 from .secrets import mask
 from .tools import ToolError, run_tool
+from .wal import WalError
 
 log = logging.getLogger(__name__)
 
-SERVER_TOOLS = ("postgres", "pg_ctl", "pg_verifybackup", "pg_checksums", "pg_controldata")
+SERVER_TOOLS = (
+    "postgres",
+    "pg_ctl",
+    "pg_verifybackup",
+    "pg_checksums",
+    "pg_controldata",
+    "pg_waldump",
+)
 _PORT = "5432"  # only names the socket file; nothing listens on the network
-_COPY_PREFIX = ".physical-test-"
+COPY_PREFIX = ".physical-test-"
 
 # Everything that could make the copy act on the outside world is off.
 _SERVER_CONF = """
@@ -103,12 +113,12 @@ def check_can_run() -> None:
 
 def remove_leftovers(work_dir: Path) -> None:
     """Delete copies left by a test that was killed. The caller holds the storage lock."""
-    for path in work_dir.glob(f"{_COPY_PREFIX}*"):
+    for path in work_dir.glob(f"{COPY_PREFIX}*"):
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path, ignore_errors=True)
 
 
-class _TemporaryServer:
+class TemporaryServer:
     def __init__(self, bin_dir: Path, data: Path, conf: Path, root: Path, start_timeout: float):
         self.bin_dir, self.data, self.conf = bin_dir, data, conf
         self.log_file = root / "server.log"
@@ -122,7 +132,7 @@ class _TemporaryServer:
             timeout=timeout,
         )
 
-    def __enter__(self) -> _TemporaryServer:
+    def __enter__(self) -> TemporaryServer:
         seconds = str(int(self.start_timeout))
         options = f"-c config_file={shlex.quote(str(self.conf))}"
         try:
@@ -145,6 +155,20 @@ class _TemporaryServer:
             except ToolError as exc:
                 log.warning("stopping the temporary server (%s): %s", mode, exc)
 
+    def wait_until_open(self, endpoint: Endpoint) -> None:
+        """Wait for the end of recovery. pg_ctl is content as soon as it has begun."""
+        deadline = time.monotonic() + self.start_timeout
+        while True:
+            try:
+                endpoint.connect().close()
+                return
+            except psycopg.OperationalError as exc:
+                if not (self.data / "postmaster.pid").exists():
+                    raise ToolError(f"recovery failed: {self.last_words() or exc}") from exc
+                if time.monotonic() > deadline:
+                    raise ToolError("recovery took too long (restore_test.timeout)") from exc
+            time.sleep(0.2)
+
     def last_words(self) -> str:
         try:
             lines = self.log_file.read_text(errors="replace").splitlines()
@@ -163,7 +187,7 @@ def _prepared_transactions(bin_dir: Path, data: Path) -> int:
     return 0
 
 
-def _isolate(root: Path, data: Path, socket_dir: Path, bin_dir: Path) -> Path:
+def isolate(root: Path, data: Path, socket_dir: Path, bin_dir: Path) -> Path:
     """Give the copy a configuration of its own. Returns the config file."""
     for name in ("standby.signal", "recovery.signal", "postmaster.pid", "postmaster.opts"):
         (data / name).unlink(missing_ok=True)
@@ -184,9 +208,9 @@ def _isolate(root: Path, data: Path, socket_dir: Path, bin_dir: Path) -> Path:
     return conf
 
 
-def _find_superuser(socket_dir: Path, login: str) -> str:
+def find_superuser(socket_dir: Path, login: str) -> str:
     """The backup user may see too little; the copy accepts any role over its socket."""
-    with _endpoint(socket_dir, login).connect() as conn:
+    with copy_endpoint(socket_dir, login).connect() as conn:
         row = conn.execute(
             "select rolname from pg_roles where rolsuper and rolcanlogin order by oid limit 1"
         ).fetchone()
@@ -198,7 +222,7 @@ def _fetch_one(database: Endpoint, sql: str):
         return conn.execute(sql).fetchone()
 
 
-def _endpoint(socket_dir: Path, user: str, dbname: str = "template1") -> Endpoint:
+def copy_endpoint(socket_dir: Path, user: str, dbname: str = "template1") -> Endpoint:
     info = make_conninfo(
         "", host=str(socket_dir), port=_PORT, user=user, dbname=dbname, sslmode="disable"
     )
@@ -208,8 +232,8 @@ def _endpoint(socket_dir: Path, user: str, dbname: str = "template1") -> Endpoin
 def _look_inside(
     run: Run, socket_dir: Path, login: str, rt: PhysicalTestConfig
 ) -> list[dict[str, Any]]:
-    user = _find_superuser(socket_dir, login)
-    with _endpoint(socket_dir, user).connect() as conn:
+    user = find_superuser(socket_dir, login)
+    with copy_endpoint(socket_dir, user).connect() as conn:
         found = [
             row[0]
             for row in conn.execute(
@@ -224,7 +248,7 @@ def _look_inside(
             checks.append(_check("database", False, "missing from the copy"))
         else:
             try:
-                where = _endpoint(socket_dir, user, name)
+                where = copy_endpoint(socket_dir, user, name)
                 with where.connect() as conn:
                     lift_limits(conn)
                     tables = list_tables(conn)
@@ -272,12 +296,17 @@ def _test_copy(
         )
         run_tool([str(bin_dir / "pg_verifybackup"), str(data)], offline, timeout=limit)
         checks.append(_check("pg_verifybackup", True, "files and WAL are good"))
+        if own := own_tablespaces(run, data, bin_dir / "pg_waldump"):
+            raise ArchiveError(
+                f"a tablespace in {own[0]} was created while the backup was made, and the copy "
+                "would use that folder of the original server; take a new backup"
+            )
 
         point_tablespaces(data, tablespaces)
-        conf = _isolate(root, data, socket_dir, bin_dir)
+        conf = isolate(root, data, socket_dir, bin_dir)
         t0 = time.monotonic()
         start_limit = parse_duration(rt.start_timeout).total_seconds()
-        with _TemporaryServer(bin_dir, data, conf, root, start_limit):
+        with TemporaryServer(bin_dir, data, conf, root, start_limit):
             took = time.monotonic() - t0
             checks.append(_check("starts", True, f"recovered in {took:.1f}s"))
             databases += _look_inside(run, socket_dir, cfg.source.user, rt)
@@ -288,7 +317,7 @@ def _test_copy(
             checks.append(_check("page checksums", True, "every page is good"))
         else:
             checks.append(_check("page checksums", True, "off on this server, not checked"))
-    except (ArchiveError, ToolError, OSError) as exc:
+    except (ArchiveError, ToolError, WalError, OSError) as exc:
         checks.append(_check("restore", False, mask(str(exc)).strip()[-800:]))
     finally:
         shutil.rmtree(socket_dir, ignore_errors=True)
@@ -322,7 +351,7 @@ def run_physical_test(cfg: Config, run: Run) -> dict[str, Any]:
 
     started = utcnow()
     log.info("restore test of physical backup %s in %s", run.run_id, work)
-    root = Path(tempfile.mkdtemp(prefix=_COPY_PREFIX, dir=work))
+    root = Path(tempfile.mkdtemp(prefix=COPY_PREFIX, dir=work))
     databases: list[dict[str, Any]] = []
     try:
         cluster = _test_copy(cfg, run, root, bin_dir, databases)

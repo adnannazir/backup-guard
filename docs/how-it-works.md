@@ -2,7 +2,8 @@
 
 ## The cycle
 
-`backup-guard run` does this, one run at a time per storage folder:
+`backup-guard run` does this, one run at a time per storage folder. When WAL is received and the
+[recovery test](point-in-time.md#how-it-is-checked) is due, that comes first.
 
 1. **Back up.** Each database is dumped into a `.partial` folder. Rows are counted in the same
    snapshot that `pg_dump` uses, while the output of `mysqldump` passes by, or by Data Pump itself,
@@ -29,6 +30,9 @@
   2026-12-15T021500Z/          a physical run
     manifest.json
     base.tar.gz  pg_wal.tar.gz  backup_manifest
+  wal/7360000000000000000/     WAL of one cluster, named after its system identifier
+    000000010000000000000005.gz
+    incoming/                  what is being received, by pg_receivewal
   state/                       latest restore test and off-site copy, per server
 ```
 
@@ -45,13 +49,14 @@ counted separately. On top of that:
 | Situation | What happens |
 | --- | --- |
 | The newest backup failed or is damaged | Nothing is deleted |
-| The last restore test failed | Nothing is deleted |
+| The last restore test or recovery test failed | Nothing is deleted |
 | A backup is dated in the future (wrong clock) | Nothing is deleted |
 | No good backup exists | Nothing is deleted |
 | The newest good backup, and the newest one that passed a restore test | Always kept |
 | A backup fails a later check | Reported. It does not take the place of a good one, but stays as long as it would have stayed undamaged, because part of it may be the only copy of something |
 | The manifest cannot be read | Reported, never deleted automatically |
 | Files of a kept backup are missing | Counts as damaged, whatever the manifest says |
+| WAL from after the start of the oldest physical backup that is still there | Never deleted, whatever state that backup is in |
 | Off-site copies | Deleted only when there is no problem at all, here or off-site |
 
 A deletion renames the folder first, so an interrupted one cannot leave something that looks like
@@ -83,6 +88,10 @@ libraries, and its tablespaces in new folders. Then:
 - `pg_checksums` finds every page good, if the cluster uses data checksums
 
 This needs the server programs of the same major version, and free space for the unpacked cluster.
+
+**The WAL** gets a test of its own: a copy is recovered to one exact position, and every table must
+have the rows that it had on the server at that position. See
+[Recovery to an exact moment](point-in-time.md#how-it-is-checked).
 
 **What no test proves:** that the data was right before the backup. Use SQL checks for facts you
 know about your data, such as "the newest order is less than a day old".

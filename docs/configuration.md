@@ -75,6 +75,7 @@ Leave the section out to take none. `physical: {}` turns it on with the defaults
 | `timeout` | `2d` | Stop a copy that runs longer |
 | `retention` | `{keep_last: 2, daily: 0, weekly: 4, monthly: 0}` | Same keys as `retention` below |
 | `restore_test` | on | See the next table |
+| `wal` | off | Also receive all WAL. See the table after the next one |
 
 The user needs the `REPLICATION` attribute, a `replication` line in `pg_hba.conf`, and two free
 `max_wal_senders`.
@@ -86,10 +87,21 @@ The user needs the `REPLICATION` attribute, a `replication` line in `pg_hba.conf
 | `enabled` | `true` | Needs the server programs of the same major version on this machine |
 | `every` | `1w` | |
 | `work_dir` | the storage folder | Where the copy is unpacked. Needs room for the uncompressed cluster |
-| `bin_dir` | found by itself | Folder with `postgres`, `pg_ctl`, `pg_verifybackup`, `pg_checksums` and `pg_controldata` |
+| `bin_dir` | found by itself | Folder with `postgres`, `pg_ctl`, `pg_verifybackup`, `pg_checksums`, `pg_controldata` and `pg_waldump` |
 | `start_timeout` | `30m` | Time allowed for replaying the WAL |
 | `timeout` | `1d` | Limit for each checking program |
 | `checks` | `[]` | SQL checks, as below |
+
+`physical.wal` receives the WAL all the time, so you can
+[recover to an exact moment](point-in-time.md). `wal: {}` turns it on with the defaults.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `slot` | `backup_guard` | Name of the replication slot. It is created when it is not there. Two backup-guards for one server need two names |
+| `compress` | `1` | gzip level, `1` to `9` |
+| `max_lag` | `15m` | A problem is reported when what has been received is older |
+| `offsite_every` | `5m` | With `remote`: how often the unfinished WAL file is copied. Finished ones are copied at once |
+| `restore_test_every` | `1w` | How often `run` recovers a copy to an exact moment and compares the data. `null` turns it off, and so does `physical.restore_test.enabled: false` |
 
 ## `retention`
 

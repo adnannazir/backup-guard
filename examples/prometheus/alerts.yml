@@ -37,6 +37,15 @@ groups:
         annotations:
           summary: "The dump of {{ $labels.database }} is less than half of yesterday's size"
 
+      - alert: PostgresWalNotReceived
+        expr: |
+          time() - backup_guard_wal_received_timestamp_seconds > 30 * 60
+            or backup_guard_wal_complete == 0
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.server }} cannot be recovered to the present moment"
+
       - alert: PostgresBackupDiskFilling
         expr: |
           backup_guard_storage_free_bytes

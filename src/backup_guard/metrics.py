@@ -14,7 +14,7 @@ from typing import Any
 from . import __version__
 from .config import Config
 from .manifest import from_iso, is_good
-from .status import Health, KindHealth, check_health
+from .status import Health, KindHealth, WalHealth, check_health
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +91,20 @@ def _add_kind(page: _Page, kind: KindHealth, labels: dict[str, str]) -> None:
         page.add("last_offsite_bytes", "Its size off-site.", kind.remote.get("size"), **labels)
 
 
+def _add_wal(page: _Page, wal: WalHealth, labels: dict[str, str]) -> None:
+    complete = "Up to when all WAL has been received."
+    page.add("wal_received_timestamp_seconds", complete, _stamp(wal.until), **labels)
+    page.add("wal_behind_bytes", "WAL that is not here yet.", wal.behind_bytes, **labels)
+    page.add("wal_archive_bytes", "Size of the WAL kept locally.", wal.size_bytes, **labels)
+    start = _stamp(wal.since)
+    page.add("recovery_window_start_timestamp_seconds", "Earliest moment.", start, **labels)
+    text = "1 if WAL after the newest physical backup has no hole."
+    page.add("wal_complete", text, not wal.missing, **labels)
+    _add_test(page, "last_recovery_test", "recovery test", wal.last_test, **labels)
+    when = _stamp(wal.offsite_at)
+    page.add("wal_last_offsite_timestamp_seconds", "Last off-site copy of WAL.", when, **labels)
+
+
 def render_metrics(cfg: Config, health: Health) -> str:
     page = _Page()
     base = {"server": cfg.alerts.label or cfg.source.key}
@@ -106,6 +120,8 @@ def render_metrics(cfg: Config, health: Health) -> str:
         pass
     for kind in health.kinds.values():
         _add_kind(page, kind, {**base, "type": kind.kind})
+    if health.wal:
+        _add_wal(page, health.wal, base)
     return page.text()
 
 

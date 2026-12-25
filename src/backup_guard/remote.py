@@ -6,6 +6,11 @@
 
 A folder without manifest.json is an unfinished upload and never counts as a backup. The
 plain manifest.json holds only what listing and clean-up need: sizes, checksums and dates.
+
+With physical.wal, the WAL archive is there as well:
+
+    <prefix>/wal/<system identifier>/000000010000000000000005.gz.age
+    <prefix>/wal/<system identifier>/000000010000000000000006.gz.partial.age    replaced as it grows
 """
 
 from __future__ import annotations
@@ -43,6 +48,17 @@ from .manifest import (
 from .retention import PrunePlan, plan_prune, restore_failed
 from .secrets import mask
 from .verify import file_problem, verify_run
+from .wal import (
+    INCOMING,
+    WAL_DIR,
+    Archive,
+    BackupEnd,
+    WalError,
+    archive_folder,
+    backup_end,
+    check_segment,
+    is_wal_file,
+)
 
 log = logging.getLogger(__name__)
 
@@ -135,8 +151,8 @@ class RemoteStore:
         except (BotoCoreError, ClientError, Boto3Error) as exc:
             raise RemoteError(f"{what}: {mask(str(exc))}") from exc
 
-    def _objects(self) -> Iterator[dict[str, Any]]:
-        start = f"{self.prefix}/" if self.prefix else ""
+    def _objects(self, below: str = "") -> Iterator[dict[str, Any]]:
+        start = (f"{self.prefix}/" if self.prefix else "") + below
         token: dict[str, str] = {}
         while True:
             page = self._call(
@@ -256,6 +272,8 @@ class RemoteStore:
                 "encryption": "age" if recipients else None,
                 "files": files,
             }
+            if run.data.get("wal"):  # tells the clean-up which WAL this backup needs
+                public["wal"] = run.data["wal"]
             write_json_atomic(temp / MANIFEST, public)
             self._put(temp / MANIFEST, self._key(run.run_id, MANIFEST), storage_class=False)
         finally:
@@ -443,6 +461,209 @@ class RemoteStore:
                     continue
             deleted.append(run_id)
         return deleted, plan.paused, errors
+
+
+class WalStore:
+    """The off-site copy of the WAL archive of one cluster."""
+
+    _TEMP = ".offsite-"
+    _REFRESH = timedelta(hours=6)
+
+    def __init__(self, cfg: Config, folder: Path) -> None:
+        self.store = RemoteStore(cfg)
+        self.folder = folder
+        self.start = self.store._key(WAL_DIR, folder.name) + "/"
+        enc = self.store.remote.encryption
+        self.recipients = parse_recipients(enc.all_recipients()) if enc else None
+        self.suffix = ".age" if enc else ""
+        self._partial_sent: tuple[str, int, datetime] | None = None
+        for path in folder.glob(f"{self._TEMP}*"):  # of a process that was killed
+            shutil.rmtree(path, ignore_errors=True)
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Ask the bucket what it has, and which backups there need WAL."""
+        self.known = {
+            name: (item["Key"], item["Size"])
+            for item in self.store._objects(f"{WAL_DIR}/{self.folder.name}/")
+            if is_wal_file(name := item["Key"].removeprefix(self.start).removesuffix(".age"))
+        }
+        ends = self._ends(self.store.list(all_sources=True).runs)
+        self.floor = None if None in ends or not ends else min(e.start_lsn for e in ends)
+        self.refreshed_at = utcnow()
+
+    def _ends(self, runs: list[Run]) -> list[BackupEnd | None]:
+        """Where the off-site backups of this cluster begin. None for one that does not say."""
+        ends: list[BackupEnd | None] = []
+        for run in runs:
+            if run.status == "unreadable":
+                ends.append(None)
+            elif run.type == "physical":
+                end = backup_end(run)
+                if end is None or end.system_id == self.folder.name:
+                    ends.append(end)
+        return ends
+
+    # -- up
+
+    def push_next(self, partial_every: timedelta) -> str | None:
+        """Copy the oldest file that is not off-site yet. Returns its name, None if all are."""
+        if utcnow() - self.refreshed_at > self._REFRESH:
+            self.refresh()
+        archive = Archive(self.folder)
+        for name, path in archive.history_files().items():
+            if path.name not in self.known and name not in self.known:
+                return self._push(path)
+        floor = self.floor // archive.size if self.floor is not None else 0
+        for key, path in sorted(archive.files.items(), key=lambda item: item[0][1:]):
+            # WAL that no off-site backup needs would only be deleted there again.
+            if path.name not in self.known and archive.number(key) >= floor:
+                sent = self._push(path)
+                self._forget_partial(f"{path.name}.partial")
+                return sent
+        growing = [p for p in archive.partials.values() if p.parent.name == INCOMING]
+        for path in growing[-1:]:
+            try:
+                size = path.stat().st_size
+            except FileNotFoundError:  # it was finished just now
+                return None
+            last = self._partial_sent
+            same_file = last and last[0] == path.name
+            if same_file and (last[1] == size or utcnow() - last[2] < partial_every):
+                return None
+            self._push(path, whole=False)
+            self._partial_sent = (path.name, size, utcnow())
+            return path.name
+        return None
+
+    def _push(self, path: Path, whole: bool = True) -> str | None:
+        temp = Path(tempfile.mkdtemp(prefix=self._TEMP, dir=self.folder))
+        try:
+            upload = temp / path.name
+            try:
+                shutil.copyfile(path, upload)  # it may move, or grow, while it is copied
+            except FileNotFoundError:
+                return None
+            if self.recipients:
+                sealed = temp / f"{path.name}.age"
+                encrypt_file(upload, sealed, self.recipients)
+                upload = sealed
+            key = f"{self.start}{upload.name}"
+            self.store._put(upload, key, storage_class=whole)
+            self.known[path.name] = (key, upload.stat().st_size)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+        log.debug("copied WAL %s off-site", path.name)
+        return path.name
+
+    def _forget_partial(self, name: str) -> None:
+        if name in self.known and self.store.remote.prune:
+            self._delete(name)
+
+    def _delete(self, name: str) -> None:
+        key = self.known[name][0]
+        self.store._call(
+            f"cannot delete {key} (set remote.prune to false if this is on purpose)",
+            self.store.client.delete_object,
+            Bucket=self.store.bucket,
+            Key=key,
+        )
+        del self.known[name]
+
+    # -- down
+
+    def fetch(self, end: BackupEnd, identity_file: Path | None = None) -> int:
+        """Bring back all WAL that a backup can use. Returns the number of files."""
+        identities = None
+        if any(key.endswith(".age") for key, _ in self.known.values()):
+            enc = self.store.remote.encryption
+            identity_file = identity_file or (enc.identity_file if enc else None)
+            if not identity_file:
+                raise CryptoError("this WAL is encrypted; give the secret key with --identity")
+            identities = load_identities(identity_file)
+        count, size = 0, 0
+        need = sum(length for _, length in self.known.values())
+        if shutil.disk_usage(self.folder).free < need:
+            raise RemoteError(f"fetching the WAL may need {human_size(need)} in {self.folder}")
+        for name in sorted(self.known):
+            if (self.folder / name).exists():
+                continue
+            if "history" not in name:
+                size = size or self._segment_size(name, identities)
+                number = int(name[8:16], 16) * (2**32 // size) + int(name[16:24], 16)
+                if number < end.end_lsn // size:
+                    continue
+            self._fetch_one(name, identities)
+            count += 1
+        return count
+
+    def _segment_size(self, name: str, identities: list | None) -> int:
+        """Look into one file; the numbers in the names depend on it."""
+        self._fetch_one(name, identities)
+        return Archive(self.folder).size
+
+    def _fetch_one(self, name: str, identities: list | None) -> None:
+        key, size = self.known[name]
+        temp = self.folder / f".tmp-{name}"
+        what = f"download of {name} failed"
+
+        def read() -> int:
+            body = self.store.client.get_object(Bucket=self.store.bucket, Key=key)["Body"]
+            with temp.open("wb") as out:
+                for block in body.iter_chunks(1024 * 1024):
+                    out.write(block)
+                return out.tell()
+
+        try:
+            if self.store._call(what, read) != size:
+                raise RemoteError(f"{what}: it is not complete")
+            if key.endswith(".age"):
+                sealed = temp.with_name(f"{temp.name}.age")
+                temp.rename(sealed)
+                decrypt_file(sealed, temp, identities)
+                sealed.unlink()
+            final = self.folder / name
+            temp.rename(final)
+            if name.endswith(".gz") and "history" not in name:
+                try:
+                    check_segment(final, self.folder.name)
+                except WalError as exc:
+                    final.unlink()
+                    raise RemoteError(f"off-site WAL {exc}") from exc
+        finally:
+            temp.unlink(missing_ok=True)
+            temp.with_name(f"{temp.name}.age").unlink(missing_ok=True)
+
+    # -- clean-up
+
+    def prune(self, runs: list[Run], size: int, dry_run: bool = False) -> int:
+        """Delete WAL from before the oldest off-site backup. Returns the number of files."""
+        ends = self._ends(runs)
+        if not ends or None in ends:
+            return 0
+        floor = min(e.start_lsn for e in ends if e) // size
+        count = 0
+        for name in sorted(self.known):
+            if "history" in name:
+                continue
+            if int(name[8:16], 16) * (2**32 // size) + int(name[16:24], 16) < floor:
+                if not dry_run:
+                    self._delete(name)
+                count += 1
+        return count
+
+
+def fetch_wal(cfg: Config, run: Run, identity_file: Path | None = None) -> tuple[int, Path]:
+    """Bring back the WAL after a fetched backup, to where restore-cluster looks for it."""
+    end = backup_end(run)
+    if end is None:
+        raise WalError(f"backup {run.run_id} does not say where it ends in the WAL")
+    folder = archive_folder(run.path.parent, end.system_id)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    store = WalStore(cfg, folder)
+    if not store.known:
+        raise RemoteError(f"there is no WAL of this cluster in {store.store.describe()}")
+    return store.fetch(end, identity_file), folder
 
 
 def remove_leftovers(storage: Path) -> None:

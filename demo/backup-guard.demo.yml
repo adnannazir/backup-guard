@@ -37,6 +37,8 @@ physical:
   every: 10m
   checkpoint: fast
   retention: {keep_last: 2, daily: 1, weekly: 0, monthly: 0}
+  # Receive every change, and prove that a copy can be brought to one exact moment.
+  wal: {restore_test_every: 10m}
   restore_test:
     every: 10m
     checks:

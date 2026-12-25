@@ -62,7 +62,8 @@ Before you start it:
    the owner with `chown -R`.
 
 Then `pg_ctl -D /var/lib/postgresql/17/restored start`. The server comes up as it was when the
-backup ended.
+backup ended. With `physical.wal`, you can go on from there [to any later
+moment](point-in-time.md#going-back), for example with `--to-latest`.
 
 ## The whole server from dumps
 

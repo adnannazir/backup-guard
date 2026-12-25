@@ -35,6 +35,10 @@ Every metric has a `server` label (`alerts.label`, or host and port). Where it a
 | `last_offsite_test_success`, `..._timestamp_seconds`, `..._duration_seconds` | The last restore test of an off-site copy |
 | `database_dump_bytes{database=...}` | Size of each database's newest dump |
 | `backups`, `backups_bytes`, `storage_free_bytes` | How many are kept, their size, free space |
+| `wal_received_timestamp_seconds`, `wal_behind_bytes` | With `physical.wal`: up to when all WAL is here; how much is not |
+| `wal_complete`, `recovery_window_start_timestamp_seconds` | 1 if there is no hole in the WAL after the newest physical backup; the earliest moment to recover to |
+| `last_recovery_test_success`, `..._timestamp_seconds`, `..._duration_seconds` | The last recovery to an exact moment |
+| `wal_archive_bytes`, `wal_last_offsite_timestamp_seconds` | Size of the WAL kept here; when WAL was last copied off-site |
 | `info{version=..., engine=...}` | Version of backup-guard, kind of server |
 
 Ready-made alert rules are in [examples/prometheus/alerts.yml](../examples/prometheus/alerts.yml).

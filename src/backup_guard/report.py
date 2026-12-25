@@ -123,6 +123,19 @@ def _card(health: Health, kind: KindHealth) -> list[dict[str, Any]]:
         )
         if kind.last_remote_test:
             tiles.append(tested(kind.last_remote_test, "Off-site restore test"))
+    if health.wal and kind.kind == "physical":
+        wal = health.wal
+        whole = wal.since and wal.seen_at and not wal.missing
+        note = f"from {wal.since:%Y-%m-%d %H:%M}" if wal.since else "not yet"
+        tiles.append(
+            {
+                "label": "Recovery to any moment",
+                "figure": f"until {ago(wal.seen_at)}" if whole else "not possible",
+                "note": f"has a hole at {wal.missing}" if wal.missing else note,
+                "state": "ok" if whole else "bad",
+            }
+        )
+        tiles.append(tested(wal.last_test, "Last recovery test"))
     count, size = len(kind.runs), human_size(sum(r.size_bytes for r in kind.runs))
     tiles.append({"label": "Kept here", "figure": str(count), "note": size, "state": "ok"})
     return tiles

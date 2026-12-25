@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+import threading
 import time
 
 import pytest
@@ -21,7 +22,7 @@ from backup_guard.physical import (
     run_physical_backup,
     walk_archive,
 )
-from backup_guard.physical_test import find_bin_dir, run_physical_test
+from backup_guard.physical_test import SERVER_TOOLS, find_bin_dir, run_physical_test
 from backup_guard.restore_test import RestoreTestError
 from backup_guard.verify import verify_run
 
@@ -319,7 +320,7 @@ def test_tablespace_map_never_keeps_original_folders(tmp_path):
 
 
 def test_wrong_server_version_is_not_used(tmp_path):
-    for tool in ("postgres", "pg_ctl", "pg_verifybackup", "pg_checksums", "pg_controldata"):
+    for tool in SERVER_TOOLS:
         (tmp_path / tool).write_text("#!/bin/sh\necho 'postgres (PostgreSQL) 11.2'\n")
         (tmp_path / tool).chmod(0o755)
     assert subprocess.run([tmp_path / "postgres"], capture_output=True, check=True).stdout
@@ -327,3 +328,46 @@ def test_wrong_server_version_is_not_used(tmp_path):
     with pytest.raises(RestoreTestError, match="not found"):
         find_bin_dir(17, tmp_path)
     assert find_bin_dir(11, tmp_path) == tmp_path
+
+
+@integration
+def test_a_tablespace_made_during_the_backup(tmp_path, source, monkeypatch):
+    """Replay would link the copy to the folder that the running server uses."""
+    from backup_guard import physical
+
+    place = tmp_path / "live space"
+    place.mkdir()
+    real = physical.run_tool
+    monkeypatch.setattr(physical, "run_tool", lambda args, *a, **k: slow(args, *a, **k))
+
+    def slow(args, *a, **k):
+        thread = threading.Thread(target=create)
+        thread.start()
+        try:
+            return real([*args, "--max-rate=8M"], *a, **k)
+        finally:
+            thread.join()
+
+    def create():
+        with source.connect() as conn:
+            # Not before the copy has read the list of tablespaces and has begun to send.
+            streaming = (
+                "select count(*) from pg_stat_progress_basebackup where phase like 'stream%'"
+            )
+            while conn.execute(streaming).fetchone()[0] == 0:
+                time.sleep(0.02)
+            conn.execute(f"create tablespace meanwhile location '{place}'")
+
+    cfg = physical_config(tmp_path, source)
+    try:
+        run = run_physical_backup(cfg)
+        assert run.ok, run.data["errors"]
+        result = run_physical_test(cfg, run)
+        assert not result["ok"]
+        assert "was created while the backup was made" in str(result["databases"][0])
+        path = write_config(tmp_path, cfg)
+        output = invoke(path, "restore-cluster", "-D", str(tmp_path / "new"), code=1)
+        assert "live space" in output and "not empty" in output
+    finally:
+        with source.connect() as conn:
+            conn.execute("drop tablespace if exists meanwhile")

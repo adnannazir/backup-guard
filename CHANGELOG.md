@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.0
+
+**Recovery to an exact moment** for PostgreSQL. Configs work as before; `physical.wal: {}` turns it on.
+
+### Added
+
+- `backup-guard receive-wal`, and `schedule` by itself, receive the WAL all the time through a
+  replication slot, check each file, and copy it off-site. See
+  [Recovery to an exact moment](docs/point-in-time.md).
+- `restore-cluster --to-time`, `--to-name`, `--to-lsn` and `--to-latest`, with `--pause`, `--timeline`,
+  `--wal-dir` and `--bin-dir`. The WAL is read first, so a moment that cannot be reached is reported at
+  once and not after hours of replay.
+- A weekly recovery test: a copy is recovered to one exact position, and every table is compared with
+  what the server held there. `restore-test --wal` does it now.
+- `fetch --wal` brings the WAL back from off-site storage.
+- `status`, `check`, `doctor`, the report and the metrics say how far back and how close to the present
+  recovery is possible, and report a hole, a delay or a failed test.
+- `run` takes a physical backup at once when there is a hole in the WAL after the last one.
+
+### Fixed
+
+- Physical backups: when a tablespace was created while the backup was being made, starting the copy
+  on the original machine would have used the folder of the running server. The restore test and
+  `restore-cluster` now refuse such a backup.
+
+### Changed
+
+- Restore tests of physical backups also need `pg_waldump`, which comes with the server programs.
+
 ## 0.4.0
 
 Backups of **Oracle Database** (18c to 26ai). Configs for the other databases work as before.

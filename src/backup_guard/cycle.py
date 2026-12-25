@@ -9,7 +9,9 @@ from __future__ import annotations
 import logging
 import shutil
 import tempfile
+import time
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 
 from .alerts import Event
@@ -18,12 +20,23 @@ from .config import Config
 from .crypto import CryptoError
 from .durations import human_duration, human_size, parse_duration
 from .lock import StorageLock
-from .manifest import Run, find_run, is_good, list_runs, save_state, utcnow
+from .manifest import (
+    Run,
+    find_run,
+    from_iso,
+    is_good,
+    iso,
+    list_runs,
+    load_state,
+    save_state,
+    utcnow,
+)
 from .metrics import write_textfile
 from .physical import run_physical_backup
 from .physical_test import remove_leftovers as remove_old_copies
 from .physical_test import run_physical_test
-from .remote import Listing, RemoteError, RemoteStore
+from .recovery_test import run_recovery_test
+from .remote import Listing, RemoteError, RemoteStore, WalStore
 from .remote import remove_leftovers as remove_old_uploads
 from .report import write_report
 from .restore_test import RestoreTestError, run_restore_test, save_result
@@ -34,15 +47,28 @@ from .status import (
     check_health,
     mark_missing_files,
     physical_due,
+    recovery_test_due,
     remote_test_due,
     restore_test_due,
 )
 from .tools import ToolError
 from .verify import runs_to_reverify, verify_run
+from .wal import (
+    MOMENT_TEST,
+    Archive,
+    WalError,
+    archive_folder,
+    archives,
+    check_archive,
+    prune_archive,
+    receiver_state,
+)
 
 log = logging.getLogger(__name__)
 
 _FETCH_PREFIX = ".offsite-test-"
+_WAL_CHECK = "wal-check"
+RECEIVER_START = 30.0
 
 
 def locked(cfg: Config) -> StorageLock:
@@ -148,6 +174,29 @@ def do_restore_test(cfg: Config, run_id: str | None = None, kind: str = "logical
     return Event("restore_test", result["ok"], title, _test_details(result), run_id=run.run_id)
 
 
+def do_recovery_test(cfg: Config, run_id: str | None = None) -> Event:
+    """Recover a copy to an exact moment, with the WAL that was received."""
+    run = find_run(_own_runs(cfg), run_id, "physical")
+    if run is None:
+        what = f"no backup {run_id}" if run_id else "no good physical backup to start from"
+        return Event("restore_test", False, "recovery test skipped", [what])
+    try:
+        result = run_recovery_test(cfg, run)
+        save_state(cfg.backup.storage, cfg.source.key, MOMENT_TEST, result)
+    except (RestoreTestError, ToolError, WalError) as exc:
+        title = "recovery test could not run"
+        return Event("restore_test", False, title, [mask(str(exc))], run_id=run.run_id)
+    except Exception as exc:
+        return crashed("restore_test", exc)
+    title = (
+        f"recovered to {result['recovered_to_time']} from backup {run.run_id} and "
+        f"{human_duration(result['replayed_s'])} of WAL, in {human_duration(result['duration_s'])}"
+        if result["ok"]
+        else f"recovery test from backup {run.run_id} failed"
+    )
+    return Event("restore_test", result["ok"], title, _test_details(result), run_id=run.run_id)
+
+
 # ----------------------------------------------------------------------------- off-site
 
 
@@ -212,12 +261,44 @@ def do_remote_test(cfg: Config, kind: str, run_id: str | None = None) -> Event:
 
 def do_prune(cfg: Config, dry_run: bool = False) -> tuple[list[str], str | None, list[str]]:
     """Returns (deleted, reason for pausing or None, errors)."""
+    if cfg.wal and cfg.wal.restore_test_every:
+        test = load_state(cfg.backup.storage, cfg.source.key, MOMENT_TEST)
+        if test and not test.get("ok"):
+            return [], "the last recovery test failed; nothing deleted", []
     runs = list_runs(cfg.backup.storage, include_partial=True)
     # Never trust a manifest alone: a kept run whose files are gone is not a backup.
     mark_missing_files(runs)
     plan = plan_prune(runs, cfg.retention_for, utcnow())
     deleted, errors = apply_prune(plan, dry_run=dry_run)
     return deleted, plan.paused, errors
+
+
+def do_wal_prune(cfg: Config, dry_run: bool = False) -> tuple[int, list[str]]:
+    """Delete WAL from before the oldest physical backup. Returns (files deleted, errors)."""
+    storage = cfg.backup.storage
+    runs = list_runs(storage)
+    count, errors = 0, []
+    for folder in archives(storage):
+        done, reason, failed = prune_archive(folder, runs, dry_run)
+        if reason:
+            log.info("WAL of cluster %s: %s", folder.name, reason)
+        count += done
+        errors += failed
+    return count, errors
+
+
+def do_remote_wal_prune(cfg: Config, dry_run: bool = False) -> tuple[int, list[str]]:
+    """Like do_wal_prune, for the off-site copy of this server's WAL."""
+    state = receiver_state(cfg.backup.storage, cfg.source.key) or {}
+    folder = archive_folder(cfg.backup.storage, str(state.get("system_identifier")))
+    if not cfg.wal or not folder.is_dir():
+        return 0, []
+    try:
+        store = WalStore(cfg, folder)
+        runs = store.store.list(all_sources=True).runs
+        return store.prune(runs, Archive(folder).size, dry_run), []
+    except (RemoteError, CryptoError) as exc:
+        return 0, [mask(str(exc))]
 
 
 def do_remote_prune(cfg: Config, listing: Listing | None = None, dry_run: bool = False):
@@ -253,6 +334,32 @@ def publish(cfg: Config, health: Health) -> list[str]:
     return errors
 
 
+def _receiving(cfg: Config, seconds: float = RECEIVER_START) -> bool:
+    """WAL goes on only from backups made after receiving began, and it may just be starting."""
+    deadline = time.monotonic() + seconds
+    while True:
+        state = receiver_state(cfg.backup.storage, cfg.source.key) or {}
+        seen = from_iso(state.get("covered_seen_at"))
+        if seen and utcnow() - seen < parse_duration(cfg.wal.max_lag):
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.5)
+
+
+def _reverify_wal(cfg: Config, every: timedelta) -> list[list[str]]:
+    """Read the whole archive again when that is due. A damaged file then counts as missing."""
+    if not cfg.wal:
+        return []
+    storage, key = cfg.backup.storage, cfg.source.key
+    last = from_iso((load_state(storage, key, _WAL_CHECK) or {}).get("finished_at"))
+    if last and utcnow() - last < every:
+        return []
+    found = [problems for f in archives(storage) if (problems := check_archive(f))]
+    save_state(storage, key, _WAL_CHECK, {"finished_at": iso(utcnow()), "problems": sum(found, [])})
+    return found
+
+
 def do_cycle(cfg: Config) -> Event:
     details: list[str] = []
     events: list[Event] = []
@@ -263,10 +370,21 @@ def do_cycle(cfg: Config) -> Event:
         if always or not event.ok:
             details.extend(f"   {d}" for d in event.details)
 
+    # First of all, because after a new physical backup there is hardly any WAL left to test.
+    recovery_tested = False
+    if cfg.wal:
+        health = check_health(cfg)
+        if recovery_test_due(cfg, health) and health.wal.since and not health.wal.missing:
+            note(do_recovery_test(cfg), always=True)
+            recovery_tested = True
+
     fresh: set[str] = set()
     for kind in cfg.kinds:
-        if kind == "physical" and not physical_due(cfg, check_health(cfg).kinds[kind]):
+        health = check_health(cfg)
+        if kind == "physical" and not physical_due(cfg, health.kinds[kind], wal=health.wal):
             continue
+        if kind == "physical" and cfg.wal and not _receiving(cfg):
+            details.append("! no WAL is being received, so this backup will be of no use for it")
         event = do_backup(cfg, kind)
         note(event)
         if event.ok:
@@ -279,10 +397,15 @@ def do_cycle(cfg: Config) -> Event:
             if not result["ok"]:
                 title = f"older backup {run.run_id} is damaged"
                 note(Event("verify", False, title, result["problems"]))
+        for problems in _reverify_wal(cfg, every):
+            note(Event("verify", False, "WAL in the archive is damaged", problems))
 
     for kind in sorted(fresh):
         if restore_test_due(cfg, check_health(cfg).kinds[kind]):
             note(do_restore_test(cfg, kind=kind), always=True)
+    if cfg.wal and "physical" in fresh and not recovery_tested:
+        if recovery_test_due(cfg, check_health(cfg)):
+            note(do_recovery_test(cfg), always=True)
 
     listing = None
     if cfg.remote:
@@ -297,6 +420,11 @@ def do_cycle(cfg: Config) -> Event:
         details.append(f"✓ pruned {len(deleted)} old backup(s)")
     if paused:
         details.append(f"! pruning paused: {paused}")
+    elif cfg.physical:
+        old, wal_errors = do_wal_prune(cfg)
+        errors += wal_errors
+        if old:
+            details.append(f"✓ deleted {old} old WAL file(s)")
     # Off-site copies are deleted only when nothing at all is wrong: they may be all that is left.
     everything_fine = all(e.ok for e in events) and not paused and check_health(cfg).ok
     if cfg.remote and cfg.remote.prune and listing and everything_fine:
@@ -306,6 +434,11 @@ def do_cycle(cfg: Config) -> Event:
             details.append(f"✓ pruned {len(gone)} off-site backup(s)")
         if remote_paused:
             details.append(f"! off-site pruning paused: {remote_paused}")
+        else:
+            old, wal_errors = do_remote_wal_prune(cfg)
+            errors += wal_errors
+            if old:
+                details.append(f"✓ deleted {old} old off-site WAL file(s)")
 
     health = check_health(cfg)
     errors += publish(cfg, health)

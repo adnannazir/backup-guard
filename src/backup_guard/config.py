@@ -263,6 +263,24 @@ class PhysicalTestConfig(_Strict):
     checks: list[SqlCheck] = Field(default_factory=list)
 
 
+class WalConfig(_Strict):
+    slot: str = Field(
+        default="backup_guard",
+        pattern=r"^[a-z0-9_]{1,63}$",
+        description="Replication slot on the server. Each backup-guard needs one of its own.",
+    )
+    compress: int = Field(default=1, ge=1, le=9, description="gzip level.")
+    max_lag: Duration = Field(
+        default="15m", description="Report a problem when the newest received WAL is older."
+    )
+    offsite_every: Duration = Field(
+        default="5m", description="Copy the unfinished WAL file off-site this often, if it grew."
+    )
+    restore_test_every: Duration | None = Field(
+        default="1w", description="Recover a copy to an exact moment and compare the data."
+    )
+
+
 class PhysicalConfig(_Strict):
     every: Duration = "1w"
     compress: int = Field(default=6, ge=0, le=9, description="gzip level, 0 for none.")
@@ -275,6 +293,9 @@ class PhysicalConfig(_Strict):
         default_factory=lambda: RetentionConfig(keep_last=2, daily=0, weekly=4, monthly=0)
     )
     restore_test: PhysicalTestConfig = Field(default_factory=PhysicalTestConfig)
+    wal: WalConfig | None = Field(
+        default=None, description="Also receive all WAL, to recover to any moment."
+    )
 
 
 class EncryptionConfig(_Strict):
@@ -458,6 +479,10 @@ class Config(_Strict):
         if self.source.engine == "oracle" and (backup.mysqldump_args or backup.block_ddl):
             raise ValueError("backup.mysqldump_args and backup.block_ddl are for MySQL and MariaDB")
         return self
+
+    @property
+    def wal(self) -> WalConfig | None:
+        return self.physical.wal if self.physical else None
 
     @property
     def kinds(self) -> list[str]:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "backup-guard"
-version = "0.4.0"
+version = "0.5.0"
 description = "PostgreSQL, MySQL, MariaDB and Oracle backups that prove they can be restored: restore tests, safe retention, encrypted S3 copies and alerts."
 readme = "README.md"
 requires-python = ">=3.10"

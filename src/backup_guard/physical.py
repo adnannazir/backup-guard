@@ -7,8 +7,8 @@ A run holds what `pg_basebackup --format=tar --wal-method=stream` writes:
     pg_wal.tar.gz      the WAL needed to make the copy consistent
     backup_manifest    PostgreSQL's own list of every file with its SHA-256
 
-The WAL in the run is enough to start the copy as it was when the backup ended. There is
-no WAL archiving here, so point-in-time recovery to a later moment is not possible.
+The WAL in the run is enough to start the copy as it was when the backup ended. To go on from
+there to a later moment, PostgreSQL needs the WAL archive as well: see wal.py.
 """
 
 from __future__ import annotations
@@ -36,10 +36,18 @@ from .backup import (
 )
 from .config import Config
 from .durations import parse_duration
-from .manifest import Run
-from .pgtools import list_databases, server_info, source_endpoint, tool_major_version
+from .manifest import Run, iso
+from .pgtools import (
+    Endpoint,
+    identify_system,
+    list_databases,
+    server_info,
+    source_endpoint,
+    tool_major_version,
+)
 from .secrets import mask
 from .tools import ToolError, run_tool
+from .wal import read_wal_range
 
 log = logging.getLogger(__name__)
 
@@ -54,10 +62,20 @@ class ArchiveError(Exception):
 # ----------------------------------------------------------------------------- taking one
 
 
-def _system_identifier(conn) -> str | None:
+def _system_identifier(source: Endpoint) -> str | None:
     try:
-        return str(conn.execute("select system_identifier from pg_control_system()").fetchone()[0])
-    except Exception:  # not allowed for this user
+        return identify_system(source)[0]
+    except Exception as exc:  # pg_basebackup will say the same, in more detail
+        log.debug("cannot identify the cluster: %s", mask(str(exc)))
+        return None
+
+
+def _server_clock(source: Endpoint) -> str | None:
+    try:
+        with source.connect() as conn:
+            # Rounded up, because iso() cuts the rest of the second off.
+            return iso(conn.execute("select clock_timestamp() + interval '1 s'").fetchone()[0])
+    except Exception:  # the copy is good all the same
         return None
 
 
@@ -68,8 +86,7 @@ def run_physical_backup(cfg: Config) -> Run:
     source = source_endpoint(cfg.source)
     try:
         major, version = server_info(source)
-        with source.connect() as conn:
-            system_id = _system_identifier(conn)
+        system_id = _system_identifier(source)
         databases = list_databases(source, [])
     except Exception as exc:
         raise BackupError(f"cannot connect to {source.describe()}: {mask(str(exc))}") from exc
@@ -114,6 +131,7 @@ def run_physical_backup(cfg: Config) -> Run:
     try:
         try:
             run_tool(args, source, timeout=parse_duration(opts.timeout).total_seconds())
+            run.data["consistent_at"] = _server_clock(source)
             for path in sorted(data.iterdir()):
                 kept = path.rename(run.path / path.name)
                 record_file(run, kept, _kind(kept.name), None, time.monotonic() - t0)
@@ -121,6 +139,7 @@ def run_physical_backup(cfg: Config) -> Run:
             manifest = read_backup_manifest(run.path / MANIFEST_FILE)
             run.data["cluster_files"] = len(manifest)
             run.data["cluster_bytes"] = sum(size for size, _ in manifest.values())
+            run.data["wal"] = read_wal_range(run.path / MANIFEST_FILE, system_id)
         except (ToolError, ArchiveError) as exc:
             log.error("  %s", exc)
             run.data["errors"].append(str(exc))

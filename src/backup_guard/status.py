@@ -9,8 +9,18 @@ from typing import Any
 from .config import Config
 from .durations import human_duration, human_size, parse_duration
 from .lock import is_locked
-from .manifest import Run, from_iso, is_good, list_runs, load_state, utcnow
+from .manifest import Run, from_iso, is_good, iso, list_runs, load_state, utcnow
+from .recovery import consistent_at
 from .retention import CLOCK_TOLERANCE
+from .wal import (
+    MOMENT_TEST,
+    Archive,
+    WalError,
+    archive_folder,
+    backup_end,
+    receiver_state,
+    settled_chain,
+)
 
 
 @dataclass
@@ -27,6 +37,35 @@ class KindHealth:
 
 
 @dataclass
+class WalHealth:
+    """The WAL that is received between physical backups, for recovery to any moment."""
+
+    since: datetime | None = None  # recovery is possible from this moment on
+    until: datetime | None = None  # up to here everything has arrived, by the server's clock
+    seen_at: datetime | None = None  # when that was, by ours
+    behind_bytes: int | None = None
+    size_bytes: int = 0
+    error: str | None = None
+    missing: str | None = None  # the first hole after the newest good physical backup
+    offsite_at: datetime | None = None
+    offsite_error: str | None = None
+    last_test: dict[str, Any] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "recoverable_from": iso(self.since),
+            "recoverable_until": iso(self.until) if self.since and not self.missing else None,
+            "received_until": iso(self.until),
+            "behind_bytes": self.behind_bytes,
+            "archive_bytes": self.size_bytes,
+            "missing": self.missing,
+            "error": self.error,
+            "last_offsite_copy": iso(self.offsite_at),
+            "last_recovery_test": self.last_test,
+        }
+
+
+@dataclass
 class Health:
     ok: bool
     problems: list[str] = field(default_factory=list)
@@ -35,6 +74,7 @@ class Health:
     checked_at: datetime = field(default_factory=utcnow)
     remote_on: bool = False
     engine: str = "postgresql"
+    wal: WalHealth | None = None
 
     @property
     def main(self) -> KindHealth:
@@ -92,6 +132,22 @@ class Health:
                     tested = self._test_line(kind.last_remote_test)
                     lines.append(f"Last off-site {name}restore test: {tested}")
         lines.append(f"Backups kept: {len(self.runs)}, {human_size(self.total_size)} in total")
+        if self.wal:
+            lines += self._wal_lines(self.wal)
+        return lines
+
+    def _wal_lines(self, wal: WalHealth) -> list[str]:
+        window = "not possible yet"
+        if wal.since and wal.until:
+            until = f"until {wal.missing}" if wal.missing else f"until {self._ago(wal.seen_at)}"
+            window = f"from {wal.since:%Y-%m-%d %H:%M} UTC {until}"
+        lines = [
+            f"Recovery to any moment: {window}, {human_size(wal.size_bytes)} of WAL",
+            f"Last recovery test: {self._test_line(wal.last_test)}",
+        ]
+        if self.remote_on:
+            when = self._ago(wal.offsite_at) if wal.offsite_at else "never"
+            lines.append(f"Last off-site copy of WAL: {when}")
         return lines
 
     def as_dict(self) -> dict[str, Any]:
@@ -114,6 +170,7 @@ class Health:
             "backups": len(self.runs),
             "total_bytes": self.total_size,
             "kinds": {name: one(kind) for name, kind in self.kinds.items()},
+            **({"wal": self.wal.as_dict()} if self.wal else {}),
         }
 
 
@@ -145,9 +202,22 @@ def remote_test_due(cfg: Config, kind: KindHealth, now: datetime | None = None) 
     return _test_due(kind.last_remote_test, cfg.remote.restore_test_every, now)
 
 
-def physical_due(cfg: Config, kind: KindHealth, now: datetime | None = None) -> bool:
+def recovery_test_due(cfg: Config, health: Health, now: datetime | None = None) -> bool:
+    if not cfg.wal or not cfg.wal.restore_test_every or not cfg.physical.restore_test.enabled:
+        return False
+    return _test_due(health.wal.last_test, cfg.wal.restore_test_every, now)
+
+
+def physical_due(
+    cfg: Config, kind: KindHealth, now: datetime | None = None, wal: WalHealth | None = None
+) -> bool:
     if not cfg.physical:
         return False
+    if wal and wal.missing:  # only a new backup makes recovery to the present possible again
+        return True
+    if wal and wal.last_test and not wal.last_test.get("ok") and kind.last_good:
+        if wal.last_test.get("run_id") == kind.last_good.run_id:
+            return True
     last = kind.last_good.data.get("started_at") if kind.last_good else None
     return _due(last, cfg.physical.every, now or utcnow())
 
@@ -246,6 +316,73 @@ def _kind_problems(cfg: Config, health: KindHealth, now: datetime) -> list[str]:
     return problems
 
 
+def _wal_health(cfg: Config, physical: KindHealth, cluster: str | None) -> WalHealth:
+    storage, key = cfg.backup.storage, cfg.source.key
+    state = receiver_state(storage, key) or {}
+    health = WalHealth(
+        until=from_iso(state.get("covered_until")),
+        seen_at=from_iso(state.get("covered_seen_at")),
+        behind_bytes=state.get("behind_bytes"),
+        error=state.get("error"),
+        offsite_at=from_iso(state.get("offsite_at")),
+        offsite_error=state.get("offsite_error"),
+        last_test=load_state(storage, key, MOMENT_TEST),
+    )
+    if not cluster:
+        return health
+    folder = archive_folder(storage, cluster)
+    health.size_bytes = Archive(folder).bytes_on_disk if folder.is_dir() else 0
+    good = [r for r in physical.runs if is_good(r) and backup_end(r)]
+    end_of_newest = None
+    for run in reversed(good):
+        if backup_end(run).system_id != cluster:
+            break
+        try:
+            chain = settled_chain(run, folder)[1]
+        except WalError as exc:
+            if run is good[-1]:
+                health.missing = str(exc)
+            break
+        if run is good[-1]:
+            health.missing = chain.missing
+            end_of_newest = chain.last_name
+        if not chain or chain.last_name != end_of_newest:
+            break  # there is a hole between this backup and the next one
+        health.since = consistent_at(run)
+    return health
+
+
+def _wal_problems(cfg: Config, health: WalHealth, physical: KindHealth, now: datetime) -> list[str]:
+    problems = []
+    limit = parse_duration(cfg.wal.max_lag)
+    limit_text = human_duration(limit.total_seconds())
+    why = f": {health.error}" if health.error else ""
+    if health.seen_at is None:
+        hint = why or "; run `backup-guard receive-wal` or `schedule`"
+        problems.append(f"no WAL has been received yet{hint}")
+    elif now - health.seen_at > limit:
+        age = human_duration((now - health.seen_at).total_seconds())
+        problems.append(f"WAL was last complete {age} ago (limit {limit_text}){why}")
+    if health.missing and physical.last_good:
+        problems.append(
+            f"WAL after physical backup {physical.last_good.run_id} has a hole at {health.missing};"
+            " recovery ends there until there is a new physical backup"
+        )
+    if health.offsite_error and (
+        health.offsite_at is None or now - health.offsite_at > max(limit, timedelta(hours=1))
+    ):
+        problems.append(f"WAL is not copied off-site: {health.offsite_error}")
+    test, every = health.last_test, cfg.wal.restore_test_every
+    if every and cfg.physical.restore_test.enabled and test:
+        if not test.get("ok"):
+            problems.append(f"last recovery test (backup {test.get('run_id')}) failed")
+        finished = from_iso(test.get("finished_at"))
+        if finished and now - finished > parse_duration(every) * 1.5 + timedelta(hours=1):
+            age = human_duration((now - finished).total_seconds())
+            problems.append(f"last recovery test was {age} ago")
+    return problems
+
+
 def _vanished_databases(cfg: Config, runs: list[Run]) -> list[str]:
     """With `databases: all`, a database that disappears is worth one alert."""
     good = [r for r in runs if is_good(r) and r.type == "logical"]
@@ -284,6 +421,12 @@ def check_health(cfg: Config, now: datetime | None = None) -> Health:
     for kind in cfg.kinds:
         health.kinds[kind] = _kind_health(cfg, kind, runs)
         health.problems += _kind_problems(cfg, health.kinds[kind], now)
+
+    if cfg.wal:
+        physical = health.kinds["physical"]
+        cluster = (receiver_state(storage, cfg.source.key) or {}).get("system_identifier")
+        health.wal = _wal_health(cfg, physical, cluster)
+        health.problems += _wal_problems(cfg, health.wal, physical, now)
 
     health.problems += _vanished_databases(cfg, runs)
     for run in runs:

@@ -311,6 +311,8 @@ class Postgres(Engine):
             tools += ["pg_dump", "pg_dumpall"]
         if cfg.physical:
             tools += ["pg_basebackup"]
+        if cfg.wal:
+            tools += ["pg_receivewal"]
         return [
             (True, f"{tool} {tool_major_version(tool)} found")
             if shutil.which(tool)
@@ -360,4 +362,43 @@ class Postgres(Engine):
                     found.append((True, f"PostgreSQL {major} server programs for tests: {where}"))
                 except (RestoreTestError, ToolError) as exc:
                     found.append((False, f"physical restore test: {exc}"))
+        if cfg.wal:
+            found += self._wal_findings(cfg, source, major)
+        return found
+
+    @staticmethod
+    def _wal_findings(cfg: Config, source: Endpoint, major: int) -> list[Finding]:
+        found: list[Finding] = []
+        if shutil.which("pg_receivewal") and tool_major_version("pg_receivewal") < major:
+            found.append((False, f"pg_receivewal is older than the server ({major})"))
+        with source.connect() as conn:
+            slots, used, limit, slot, active = conn.execute(
+                "select current_setting('max_replication_slots')::int,"
+                " (select count(*) from pg_replication_slots),"
+                " current_setting('max_slot_wal_keep_size'), max(slot_type), bool_or(active)"
+                " from (select 1) one left join pg_replication_slots on slot_name = %s",
+                (cfg.wal.slot,),
+            ).fetchone()
+        if slot is None and used >= slots:
+            found.append((False, f"all {slots} replication slots are in use; one more is needed"))
+        elif slot not in (None, "physical"):
+            found.append((False, f"slot {cfg.wal.slot} is a logical one; set physical.wal.slot"))
+        elif active:
+            found.append((True, f"WAL is being received through slot {cfg.wal.slot}"))
+        elif slot:
+            text = f"nobody receives WAL from slot {cfg.wal.slot}, and it fills the server's disk"
+            found.append((False, f"{text}; run `backup-guard receive-wal` or `schedule`"))
+        else:
+            text = (
+                f"slot {cfg.wal.slot} will be created by `backup-guard receive-wal` or `schedule`"
+            )
+            found.append((True, text))
+        if limit == "-1":
+            found.append(
+                (
+                    True,
+                    "max_slot_wal_keep_size is not set: while backup-guard is down, WAL can fill "
+                    "the server's disk (consider a limit)",
+                )
+            )
         return found

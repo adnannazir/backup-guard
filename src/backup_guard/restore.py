@@ -4,6 +4,7 @@ or a cluster in an empty folder. Nothing that is already there is changed or dro
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +13,21 @@ from .engine import DatabaseExists, engine_for
 from .manifest import Run, is_good
 from .pgtools import Endpoint
 from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
-from .restore_test import missing_tables, object_check, row_check
+from .physical_test import find_bin_dir
+from .recovery import (
+    Goal,
+    Plan,
+    config_lines,
+    find_archive,
+    install,
+    make_plan,
+    own_tablespaces,
+    tablespace_problem,
+)
+from .restore_test import RestoreTestError, missing_tables, object_check, row_check
 from .tools import ToolError, find_tool, run_tool
 from .verify import file_problem
+from .wal import WalError
 
 log = logging.getLogger(__name__)
 
@@ -90,10 +103,62 @@ def restore_logical(
     return lines
 
 
+def _program(run: Run, bin_dir: Path | None) -> Path:
+    major = int(run.data.get("server_major") or 0)
+    try:
+        return find_bin_dir(major, bin_dir) / "pg_waldump"
+    except RestoreTestError as exc:
+        raise RestoreError(f"{exc}; give their folder with --bin-dir") from exc
+
+
+def plan_recovery(
+    run: Run,
+    data_dir: Path,
+    goal: Goal,
+    *,
+    wal_dir: Path | None = None,
+    bin_dir: Path | None = None,
+    covered_until: datetime | None = None,
+) -> Plan:
+    """Find out how to get to the goal, before anything is written to the data directory."""
+    if run.type != "physical":
+        raise RestoreError(f"backup {run.run_id} is a logical one; recovery needs a physical one")
+    program = _program(run, bin_dir)
+    work = data_dir.resolve()
+    while not work.is_dir():  # where the new cluster will be, there must be space
+        work = work.parent
+    try:
+        plan = make_plan(run, find_archive(run, wal_dir), goal, program, work, covered_until)
+        if problem := tablespace_problem(plan.tablespaces):
+            raise RestoreError(problem)
+    except (WalError, OSError) as exc:
+        raise RestoreError(str(exc)) from exc
+    return plan
+
+
+def _created_meanwhile(run: Run, data_dir: Path, bin_dir: Path | None) -> list[str]:
+    try:
+        program = _program(run, bin_dir)
+    except RestoreError:
+        return ["not checked: whether a tablespace was created while the backup was made"]
+    if problem := tablespace_problem(own_tablespaces(run, data_dir, program)):
+        raise ArchiveError(problem)
+    return []
+
+
 def restore_cluster(
-    run: Run, data_dir: Path, tablespaces: dict[str, Path], *, force: bool = False
+    run: Run,
+    data_dir: Path,
+    tablespaces: dict[str, Path],
+    *,
+    force: bool = False,
+    plan: Plan | None = None,
+    bin_dir: Path | None = None,
 ) -> list[str]:
-    """Unpack a physical backup into an empty folder, ready to be started."""
+    """Unpack a physical backup into an empty folder, ready to be started.
+
+    With a plan, PostgreSQL goes on to the chosen moment when it starts.
+    """
     _refuse_bad(run, force)
     if run.type != "physical":
         raise RestoreError(f"backup {run.run_id} is a logical one; use `backup-guard restore`")
@@ -113,7 +178,13 @@ def restore_cluster(
         else:
             run_tool(["pg_verifybackup", str(data_dir)], Endpoint(conninfo=""))
             lines.append("pg_verifybackup: files and WAL are good")
+        lines += _created_meanwhile(run, data_dir, bin_dir)
         point_tablespaces(data_dir, tablespaces)
-    except (ArchiveError, ToolError, OSError) as exc:
+        if plan:
+            install(plan, data_dir)
+            with (data_dir / "postgresql.auto.conf").open("a") as conf:
+                conf.write("\n# Recovery to a chosen moment, by backup-guard restore-cluster\n")
+                conf.write(config_lines(plan.settings))
+    except (ArchiveError, ToolError, WalError, OSError) as exc:
         raise RestoreError(f"{exc}\n{data_dir} is not usable; empty it before you retry") from exc
     return lines

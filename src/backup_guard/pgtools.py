@@ -103,6 +103,15 @@ def server_info(endpoint: Endpoint) -> tuple[int, str]:
     return int(num) // 10000, full
 
 
+def identify_system(endpoint: Endpoint) -> tuple[str, int]:
+    """System identifier and timeline of the cluster. Needs only the REPLICATION attribute."""
+    replication = Endpoint(make_conninfo(endpoint.conninfo, replication="true"), endpoint.password)
+    with replication.connect() as conn:
+        row = conn.execute("IDENTIFY_SYSTEM").fetchone()
+    system_id = row[0].decode() if isinstance(row[0], bytes) else str(row[0])
+    return system_id, int(row[1])
+
+
 def list_databases(endpoint: Endpoint, exclude: Sequence[str]) -> list[str]:
     with endpoint.connect() as conn:
         rows = conn.execute(

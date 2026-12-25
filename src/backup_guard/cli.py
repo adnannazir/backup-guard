@@ -10,6 +10,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -30,9 +31,12 @@ from .cycle import (
     do_cycle,
     do_prune,
     do_push,
+    do_recovery_test,
     do_remote_prune,
     do_remote_test,
+    do_remote_wal_prune,
     do_restore_test,
+    do_wal_prune,
     locked,
     publish,
 )
@@ -42,14 +46,17 @@ from .engine import Finding, engine_for
 from .lock import LockBusy
 from .manifest import Run, find_run, is_good, list_runs, utcnow
 from .metrics import render_metrics, serve
-from .remote import RemoteError, RemoteStore
+from .recovery import Goal, choose_run, parse_moment
+from .remote import RemoteError, RemoteStore, fetch_wal
 from .report import render_text, write_report
-from .restore import RestoreError, restore_cluster, restore_logical
+from .restore import RestoreError, plan_recovery, restore_cluster, restore_logical
 from .retention import delete_run
 from .secrets import MaskFilter, mask
 from .status import check_health
 from .tools import ToolError
 from .verify import verify_run
+from .wal import WalError, covered_until, parse_lsn
+from .wal_receiver import WalReceiver, receiving
 
 log = logging.getLogger("backup_guard")
 
@@ -304,10 +311,21 @@ def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
 @click.argument("run_id", required=False)
 @kind_option
 @click.option("--remote", is_flag=True, help="Fetch the off-site copy and test that.")
+@click.option("--wal", is_flag=True, help="Recover to an exact moment and compare the data.")
 @pass_ctx
-def restore_test(ctx: Ctx, run_id: str | None, kind: str | None, remote: bool) -> None:
-    """Restore a backup (default: newest good one) in a scratch place and check it."""
+def restore_test(ctx: Ctx, run_id: str | None, kind: str | None, remote: bool, wal: bool) -> None:
+    """Restore a backup (default: newest good one) in a scratch place and check it.
+
+    With --wal: note what the server holds at this moment, recover a copy of the newest physical
+    backup to exactly there with the WAL received since, and compare every table.
+    """
     cfg = ctx.cfg
+    if wal:
+        if remote or kind == "logical":
+            raise click.UsageError("--wal works with local physical backups")
+        if cfg.wal is None:
+            _fail("physical.wal is not configured", EXIT_CONFIG)
+        kind = "physical"
     if run_id and not kind:
         kind = next((r.type for r in _runs(cfg) if r.run_id == run_id), None)
     kind = _kind(cfg, kind)
@@ -315,6 +333,8 @@ def restore_test(ctx: Ctx, run_id: str | None, kind: str | None, remote: bool) -
         _fail("restore_test is not configured", EXIT_CONFIG)
 
     def work() -> Event:
+        if wal:
+            return do_recovery_test(cfg, run_id)
         if remote:
             return do_remote_test(cfg, kind, run_id)
         return do_restore_test(cfg, run_id, kind)
@@ -402,6 +422,22 @@ def restore(
     help="New or empty folder for the data directory.",
 )
 @click.option("--tablespace", "mapping", multiple=True, metavar="OID=FOLDER")
+@click.option("--to-time", metavar="TIME", help="Recover to '2026-12-25 14:05:00+01:00'.")
+@click.option("--to-lsn", metavar="LSN", help="Recover to a position in the WAL, like 1/6F2A0C8.")
+@click.option("--to-name", metavar="NAME", help="Recover to a pg_create_restore_point().")
+@click.option("--to-latest", is_flag=True, help="Recover everything that has been received.")
+@click.option("--timeline", type=click.IntRange(1), help="Follow this one (default: the newest).")
+@click.option("--pause", is_flag=True, help="Stay read-only at that moment, to look around first.")
+@click.option(
+    "--wal-dir",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    help="Folder with the WAL (default: the folder `wal` next to the backup).",
+)
+@click.option(
+    "--bin-dir",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    help="Folder with the PostgreSQL programs of the backup's version.",
+)
 @from_option
 @force_option
 @pass_ctx
@@ -410,11 +446,32 @@ def restore_cluster_command(
     run_id: str | None,
     data_dir: Path,
     mapping: tuple[str, ...],
+    to_time: str | None,
+    to_lsn: str | None,
+    to_name: str | None,
+    to_latest: bool,
+    timeline: int | None,
+    pause: bool,
+    wal_dir: Path | None,
+    bin_dir: Path | None,
     folder: Path | None,
     force: bool,
 ) -> None:
-    """Unpack a physical backup into an empty folder, ready to start."""
-    chosen = _choose_run(ctx, run_id, folder, "physical")
+    """Unpack a physical backup into an empty folder, ready to start.
+
+    With one of the --to options, PostgreSQL goes on from there to the moment you choose, using
+    the WAL that `receive-wal` or `schedule` has received. Without RUN_ID, the newest backup from
+    before that moment is taken.
+    """
+    goal = _goal(to_time, to_lsn, to_name, to_latest, timeline)
+    if pause and (goal is None or to_latest):
+        raise click.UsageError("--pause needs --to-time, --to-lsn or --to-name")
+    if goal and not run_id and not folder:
+        chosen = choose_run(_runs(ctx.cfg), goal)
+        if chosen is None:
+            _fail(f"no good physical backup was finished before {goal}")
+    else:
+        chosen = _choose_run(ctx, run_id, folder, "physical")
     tablespaces = {}
     for item in mapping:
         oid, _, where = item.partition("=")
@@ -422,7 +479,21 @@ def restore_cluster_command(
             raise click.UsageError(f"--tablespace {item}: write OID=FOLDER")
         tablespaces[oid] = Path(where)
     try:
-        lines = restore_cluster(chosen, data_dir, tablespaces, force=force)
+        plan = None
+        if goal:
+            bin_dir = bin_dir or (None if folder else _bin_dir(ctx.cfg))
+            covered = None if folder else covered_until(ctx.cfg)
+            click.echo(f"looking for {goal} in the WAL after backup {chosen.run_id}")
+            plan = plan_recovery(
+                chosen, data_dir, goal, wal_dir=wal_dir, bin_dir=bin_dir, covered_until=covered
+            )
+            if pause:
+                plan.settings["recovery_target_action"] = "pause"
+            for line in plan.lines:
+                click.echo(f"✓ {line}")
+        lines = restore_cluster(
+            chosen, data_dir, tablespaces, force=force, plan=plan, bin_dir=bin_dir
+        )
     except RestoreError as exc:
         _fail(str(exc))
     for line in lines:
@@ -435,7 +506,45 @@ def restore_cluster_command(
         "  2. On Debian and Ubuntu, bring postgresql.conf and pg_hba.conf from /etc/postgresql;\n"
         "     they are not part of the data directory.\n"
         f"  3. Start it with: pg_ctl -D {data_dir} start"
+        + (_AFTERWARDS if plan else "")
+        + (_PAUSED if pause else "")
     )
+
+
+_AFTERWARDS = """
+     It replays the WAL first. The server log says when it has arrived ("recovery stopping") and
+     when it is open for writing ("archive recovery complete"). Keep the WAL folder where it is
+     until then."""
+_PAUSED = """
+  4. It stays read-only at that moment. To open it: select pg_wal_replay_resume();"""
+
+
+def _bin_dir(cfg: Config) -> Path | None:
+    return cfg.physical.restore_test.bin_dir if cfg.physical else None
+
+
+def _goal(
+    to_time: str | None,
+    to_lsn: str | None,
+    to_name: str | None,
+    to_latest: bool,
+    timeline: int | None,
+) -> Goal | None:
+    if sum(map(bool, (to_time, to_lsn, to_name, to_latest))) > 1:
+        raise click.UsageError("choose one of --to-time, --to-lsn, --to-name and --to-latest")
+    if not (to_time or to_lsn or to_name or to_latest):
+        if timeline:
+            raise click.UsageError("--timeline needs one of the --to options")
+        return None
+    try:
+        return Goal(
+            time=parse_moment(to_time) if to_time else None,
+            lsn=parse_lsn(to_lsn) if to_lsn else None,
+            name=to_name,
+            timeline=timeline,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
 
 
 # --------------------------------------------------------------------------- off-site
@@ -470,12 +579,21 @@ def push(ctx: Ctx, run_id: str | None) -> None:
     type=click.Path(path_type=Path, exists=True, dir_okay=False),
     help="File with the age or SSH secret key.",
 )
+@click.option("--wal", is_flag=True, help="Also the WAL after it, for restore-cluster --to-...")
 @kind_option
 @pass_ctx
 def fetch(
-    ctx: Ctx, run_id: str | None, output: Path, identity: Path | None, kind: str | None
+    ctx: Ctx,
+    run_id: str | None,
+    output: Path,
+    identity: Path | None,
+    wal: bool,
+    kind: str | None,
 ) -> None:
     """Download an off-site backup (default: the newest), decrypt it and verify it."""
+    if wal and kind == "logical":
+        raise click.UsageError("WAL goes with physical backups")
+    kind = "physical" if wal else kind
     cfg = ctx.cfg
     try:
         store = RemoteStore(cfg)
@@ -485,10 +603,16 @@ def fetch(
         if found is None:
             others = "" if run_id else "; with a RUN_ID, copies of other servers are found too"
             _fail(f"no such backup in {store.describe()}{others}")
+        if wal and found.type != "physical":
+            _fail(f"{run_id} is a logical backup; WAL goes with physical ones")
         fetched = store.fetch(found.run_id, output, identity)
-    except (RemoteError, CryptoError, OSError) as exc:
+        if wal:
+            count, folder = fetch_wal(cfg, fetched, identity)
+    except (RemoteError, CryptoError, WalError, OSError) as exc:
         _fail(str(exc))
     click.echo(f"fetched and verified {fetched.run_id} in {fetched.path}")
+    if wal:
+        click.echo(f"fetched and verified {count} WAL file(s) in {folder}")
 
 
 @main.command()
@@ -527,8 +651,15 @@ def prune(ctx: Ctx, dry_run: bool, remote: bool) -> None:
         deleted, paused, errors = (
             do_remote_prune(cfg, dry_run=dry_run) if remote else do_prune(cfg, dry_run)
         )
+        segments = 0
+        if cfg.physical and not paused:
+            clean = do_remote_wal_prune if remote else do_wal_prune
+            segments, wal_errors = clean(cfg, dry_run)
+            errors = [*errors, *wal_errors]
     verb = "would delete" if dry_run else "deleted"
     click.echo(f"{verb} {len(deleted)} backup(s)" + (f": {', '.join(deleted)}" if deleted else ""))
+    if segments:
+        click.echo(f"{verb} {segments} WAL file(s)")
     if paused:
         click.echo(f"pruning paused: {paused}")
     if errors:
@@ -649,6 +780,25 @@ def doctor(ctx: Ctx, send_test_alert: bool) -> None:
     sys.exit(EXIT_OK if all(ok for ok, _ in results) else EXIT_FAILED)
 
 
+# --------------------------------------------------------------------------- receive-wal
+
+
+@main.command("receive-wal")
+@pass_ctx
+def receive_wal(ctx: Ctx) -> None:
+    """Receive WAL until it is stopped, for recovery to any moment. `schedule` does this itself.
+
+    Run this as a service when `run` is started by cron. `check` reports when it falls behind.
+    """
+    cfg = ctx.cfg
+    if cfg.wal is None:
+        _fail("physical.wal is not configured", EXIT_CONFIG)
+    stop = threading.Event()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stop.set())
+    WalReceiver(cfg).run(stop)
+
+
 # --------------------------------------------------------------------------- schedule
 
 
@@ -702,28 +852,33 @@ def schedule(ctx: Ctx, run_now: bool) -> None:
         next_cycle.isoformat(timespec="seconds"),
     )
 
-    while not stopping:
-        now = utcnow()
-        if now >= next_cycle:
-            try:
-                event = _with_lock(cfg, "cycle", lambda: do_cycle(cfg))
-                alerted = set()  # the cycle alert already covers the current problems
-            except LockBusy as exc:
-                event = Event("cycle", False, "backup skipped, another run is active", [str(exc)])
-            notify(cfg.alerts, event)
-            next_cycle = next_start(cfg, utcnow(), utcnow())
-        elif now >= next_check:
-            try:
-                health = check_health(cfg)
-                publish(cfg, health)
-                if new := set(health.problems) - alerted:
-                    notify(cfg.alerts, Event("stale", False, "backups need attention", sorted(new)))
-                alerted = (alerted | new) if health.problems else set()
-            except Exception as exc:  # keep the scheduler alive; report and carry on
-                notify(cfg.alerts, crashed("stale", exc))
-            next_check = utcnow() + check_every
-        wait = (min(next_cycle, next_check) - utcnow()).total_seconds()
-        time.sleep(1 if stopping else min(5.0, max(0.5, wait)))
+    with receiving(cfg):
+        while not stopping:
+            now = utcnow()
+            if now >= next_cycle:
+                try:
+                    event = _with_lock(cfg, "cycle", lambda: do_cycle(cfg))
+                    alerted = set()  # the cycle alert already covers the current problems
+                except LockBusy as exc:
+                    event = Event(
+                        "cycle", False, "backup skipped, another run is active", [str(exc)]
+                    )
+                notify(cfg.alerts, event)
+                next_cycle = next_start(cfg, utcnow(), utcnow())
+            elif now >= next_check:
+                try:
+                    health = check_health(cfg)
+                    publish(cfg, health)
+                    if new := set(health.problems) - alerted:
+                        notify(
+                            cfg.alerts, Event("stale", False, "backups need attention", sorted(new))
+                        )
+                    alerted = (alerted | new) if health.problems else set()
+                except Exception as exc:  # keep the scheduler alive; report and carry on
+                    notify(cfg.alerts, crashed("stale", exc))
+                next_check = utcnow() + check_every
+            wait = (min(next_cycle, next_check) - utcnow()).total_seconds()
+            time.sleep(1 if stopping else min(5.0, max(0.5, wait)))
     log.info("scheduler stopped")
 
 
