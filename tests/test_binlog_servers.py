@@ -729,8 +729,14 @@ def test_nothing_is_lost_when_the_receiver_stops(cfg, source, scratch, shops, mo
         with Busy(source, shops), Receiving(cfg):
             time.sleep(2)
     # As if it had been killed in the middle of an event.
-    series = binlog.all_series(archive_of(cfg))
-    part = series[-1].last.path
+    # The newest piece may have become full just then, so there may have to be another one.
+    for _ in range(5):
+        part = binlog.all_series(archive_of(cfg))[-1].last.path
+        if part.suffix == ".part":
+            break
+        source.run("insert into one.no_key values (9, 'one more')")
+        with Receiving(cfg) as again, source.connect() as conn:
+            again.wait_for(server_position(conn))
     assert part.suffix == ".part"
     part.write_bytes(part.read_bytes()[:-7])
     expected = state_of(source)
