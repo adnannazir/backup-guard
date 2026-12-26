@@ -49,8 +49,8 @@ backup-guard status            # Recovery to any moment: from ... until 3.1s ago
 
 For the server, backup-guard is one more replica. No `mysqlbinlog` is needed on its machine.
 
-**A MySQL 8.0 server needs the client programs of 8.0 for this** (`--build-arg CLIENT=mysql:8.0` for
-the Docker image). Newer ones make good backups of it, but cannot read its position in the binary log.
+**A MySQL 8.0 server needs the client programs of 8.0 for this** (for Docker, the
+image `mysql-8.0`). Newer ones make good backups of it, but cannot read its position in the binary log.
 `doctor` tells you.
 
 ### How long the server keeps its log

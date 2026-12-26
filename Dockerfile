@@ -3,7 +3,8 @@
 # Dumps work with servers of this major version and older ones. Restore tests of physical
 # backups start the copied cluster, so for those the version has to be the same:
 #   docker build --build-arg PG_MAJOR=16 -t backup-guard:16 .
-ARG PG_MAJOR=18
+# Ready images: ghcr.io/adnannazir/backup-guard, made from docker-bake.hcl
+ARG PG_MAJOR=19
 ARG PYTHON_VERSION=3.12
 
 FROM python:${PYTHON_VERSION}-slim-bookworm AS python
@@ -16,7 +17,7 @@ COPY --from=python /usr/local/bin/ /usr/local/bin/
 COPY --from=python /usr/local/lib/ /usr/local/lib/
 RUN ldconfig && python3 -m venv /opt/backup-guard
 
-COPY pyproject.toml README.md /build/
+COPY pyproject.toml README.md LICENSE /build/
 COPY src /build/src
 RUN /opt/backup-guard/bin/pip install --no-cache-dir '/build[all]' && rm -rf /build
 

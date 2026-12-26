@@ -59,3 +59,17 @@ to `host=... service=... user=system password=...`.
 - **A new kind of backup needs a test that restores it** on a real server.
 - Keep the formats standard, so people can restore without this tool.
 - Use generated data only in tests, examples and screenshots.
+
+## Making a release
+
+1. Set the version in `src/backup_guard/__init__.py`, and give it a section in `CHANGELOG.md`.
+2. Rehearse it: push the commit to a branch such as `release/0.6.1`. This runs all tests, builds the
+   package, and builds and tries every image, but publishes nothing.
+3. Push the tag: `git tag v0.6.1 && git push origin v0.6.1`. This does the same again, and then
+   publishes the images on ghcr.io, the package on PyPI, and a release on GitHub, in this order.
+
+PyPI has to know the workflow once: a
+[trusted publisher](https://docs.pypi.org/trusted-publishers/) for the project `backup-guard` with this
+repository, the workflow `release.yml` and the environment `pypi`. There is no token to keep.
+
+The list of images is in `docker-bake.hcl` and in `release.yml`.

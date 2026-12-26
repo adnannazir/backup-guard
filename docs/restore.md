@@ -83,7 +83,7 @@ Repeat the last line for each database. `globals.sql` has no role passwords unle
 You need three things: access to the bucket, the secret key, and this tool on any machine.
 
 ```bash
-pip install "backup-guard[all] @ git+https://github.com/adnannazir/backup-guard"
+pip install "backup-guard[all]"
 ```
 
 ```yaml

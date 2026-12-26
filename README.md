@@ -14,7 +14,7 @@ backup-guard backs up your database server, **restores the newest backup in a sc
 checks the data**, copies it encrypted to S3 storage, deletes old backups safely, and tells you the
 moment anything goes wrong.
 
-![Status report of the demo: healthy, restore tests passed, encrypted off-site copies](docs/report.png)
+![Status report of the demo: healthy, restore tests passed, encrypted off-site copies](https://raw.githubusercontent.com/adnannazir/backup-guard/main/docs/report.png)
 
 ## Why
 
@@ -68,7 +68,7 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 | --- | --- |
 | **Database dumps** | One for each database, with the database's own program: `pg_dump`, `mysqldump`, `mariadb-dump` or, for the schemas of Oracle, Data Pump. Users and their rights are saved as well |
 | **Whole-cluster copies** | PostgreSQL only: `pg_basebackup` with the WAL it needs, for fast recovery of everything at once |
-| **Recovery to an exact moment** | Receives the WAL of PostgreSQL, or the binary log of MySQL and MariaDB, all the time, and brings the server back as it was at any second since a backup. How: [PostgreSQL](docs/point-in-time.md), [MySQL and MariaDB](docs/mysql-point-in-time.md) |
+| **Recovery to an exact moment** | Receives the WAL of PostgreSQL, or the binary log of MySQL and MariaDB, all the time, and brings the server back as it was at any second since a backup. How: [PostgreSQL](https://github.com/adnannazir/backup-guard/blob/main/docs/point-in-time.md), [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql-point-in-time.md) |
 | **Verify** | SHA-256 of every file; each dump must be readable to its end; every file of a cluster copy must match PostgreSQL's own `backup_manifest`. Kept backups are read again every week |
 | **Restore test** | Dumps are restored into a scratch server: every table, exact row counts of the very same dump, indexes, constraints, views, stored code, and your own SQL checks. Cluster copies are started in isolation, opened, and checked page by page. For the WAL and the binary log, a copy is recovered to one exact position and every table compared with what the server held there |
 | **Off-site copy** | Any S3-compatible storage. Encrypted before it leaves with a public key, so the secret key does not have to be on the backup server. The off-site copy can be restore-tested too |
@@ -79,35 +79,47 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 
 Nothing is locked in: the files are ordinary `pg_dump` archives, SQL or Data Pump files packed with gzip,
 `pg_basebackup` tar files and [age](https://age-encryption.org) files, so you can
-[restore by hand](docs/restore.md#without-backup-guard) without this tool.
+[restore by hand](https://github.com/adnannazir/backup-guard/blob/main/docs/restore.md#without-backup-guard) without this tool.
 
 ## Install
 
-**Docker.** The image holds the client programs. Choose the version of your server:
+**Docker.** Pick the image with the version of your server. The database's own programs are in it:
 
 ```bash
-docker build --build-arg PG_MAJOR=17 -t backup-guard .                                  # PostgreSQL
-docker build -f Dockerfile.mysql --build-arg CLIENT=mysql:8.4 -t backup-guard .         # MySQL
-docker build -f Dockerfile.mysql --build-arg CLIENT=mariadb:11.8 -t backup-guard .      # MariaDB
-docker build -t backup-guard .                                                          # Oracle
+docker pull ghcr.io/adnannazir/backup-guard:postgres-17
+```
+
+| Server | Tags |
+| --- | --- |
+| PostgreSQL | `postgres-14` to `postgres-19` |
+| MySQL | `mysql-8.0`, `mysql-8.4`, `mysql-9.7`, `mysql-26.10` |
+| MariaDB | `mariadb-10.11`, `mariadb-11.4`, `mariadb-11.8`, `mariadb-12.3` |
+| Oracle | `oracle` |
+
+With the config [below](#configuration) in `backup-guard.yml`:
+
+```bash
 docker run --rm -v ./backup-guard.yml:/etc/backup-guard/backup-guard.yml:ro \
   -v backup-guard-backups:/var/lib/backup-guard/backups \
-  -e SOURCE_PASSWORD -e SCRATCH_PASSWORD backup-guard run
+  -e SOURCE_PASSWORD -e SCRATCH_PASSWORD \
+  ghcr.io/adnannazir/backup-guard:postgres-17 doctor
 ```
+
+The images are for x86-64 and ARM64. To stay on one version of backup-guard, put it in front, like
+`0.6.1-postgres-17`. `latest` is the image for PostgreSQL 19.
 
 **pip.** Needs the client programs of your database on the PATH. For Oracle, none are needed:
 
 ```bash
-pip install "backup-guard[all] @ git+https://github.com/adnannazir/backup-guard"
-backup-guard -c /etc/backup-guard/backup-guard.yml doctor
+pipx install "backup-guard[all]"      # or, in a virtual environment: pip install "backup-guard[all]"
 ```
 
 `[all]` brings support for MySQL, MariaDB and Oracle, S3 and encryption. Without it, you get PostgreSQL and
 local backups. Run it as an ordinary user such as `postgres`, not as root.
 
 `backup-guard doctor` checks the config, connections, rights, versions, disk and alert channels before
-the first real run. Then start `backup-guard run` from [cron](examples/cron), a
-[systemd timer](examples/systemd) or a [Kubernetes CronJob](examples/kubernetes-cronjob.yml), or
+the first real run. Then start `backup-guard run` from [cron](https://github.com/adnannazir/backup-guard/blob/main/examples/cron), a
+[systemd timer](https://github.com/adnannazir/backup-guard/tree/main/examples/systemd) or a [Kubernetes CronJob](https://github.com/adnannazir/backup-guard/blob/main/examples/kubernetes-cronjob.yml), or
 keep `backup-guard schedule` running in a container.
 
 ## Configuration
@@ -190,7 +202,7 @@ restore_test:
   password_env: SCRATCH_PASSWORD
 ```
 
-Every option is in [docs/configuration.md](docs/configuration.md). One config is for one server; for
+Every option is in [docs/configuration.md](https://github.com/adnannazir/backup-guard/blob/main/docs/configuration.md). One config is for one server; for
 more servers, use one config file each.
 
 ## Commands
@@ -239,12 +251,12 @@ CREATE USER backup_user@'%' IDENTIFIED BY '...';
 GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON *.* TO backup_user@'%';
 ```
 
-[Recovery to an exact moment](docs/mysql-point-in-time.md#turning-it-on) needs two or three more.
+[Recovery to an exact moment](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql-point-in-time.md#turning-it-on) needs two or three more.
 With less than that, MySQL would leave triggers, events or procedures out of the dump without a word.
 backup-guard checks the rights before each dump and stops with an error instead.
 
 For Oracle, the user needs the role `DATAPUMP_EXP_FULL_DATABASE` and a directory object for the files
-on their way. [The statements are here](docs/oracle.md#the-backup-user).
+on their way. [The statements are here](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md#the-backup-user).
 
 ## Good to know
 
@@ -258,8 +270,8 @@ on their way. [The statements are here](docs/oracle.md#the-backup-user).
 - **MySQL, MariaDB and Oracle are backed up with dumps only.** Loading a large dump takes much longer than
   copying files back, as [Percona XtraBackup](https://docs.percona.com/percona-xtrabackup/),
   mariadb-backup and RMAN do. The time of the last restore test tells you how long. There are
-  [a few more things to know](docs/mysql.md), for example about MyISAM tables and FLOAT columns, and
-  [some for Oracle](docs/oracle.md#good-to-know).
+  [a few more things to know](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md), for example about MyISAM tables and FLOAT columns, and
+  [some for Oracle](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md#good-to-know).
 - **Passwords of database users** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
   Set them again after rebuilding a server from dumps. Physical backups contain them.
 - **Local backups are not encrypted**, only the off-site copies. Protect the storage folder and
@@ -267,16 +279,16 @@ on their way. [The statements are here](docs/oracle.md#the-backup-user).
 
 ## Documentation
 
-- [Configuration](docs/configuration.md): every option
-- [MySQL and MariaDB](docs/mysql.md): versions, rights, the scratch server, limits
-- [Oracle Database](docs/oracle.md): versions, rights, how the files travel, limits, RMAN
-- Recovery to an exact moment: [PostgreSQL](docs/point-in-time.md),
-  [MySQL and MariaDB](docs/mysql-point-in-time.md)
-- [Restoring](docs/restore.md): what to do when you need a backup, with and without this tool
-- [How it works](docs/how-it-works.md): files, safety rules, what each test proves
-- [Monitoring](docs/monitoring.md): metrics and Prometheus alert rules
-- [Upgrading from 0.1](docs/upgrade-0.2.md)
-- [Security](SECURITY.md), [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md)
+- [Configuration](https://github.com/adnannazir/backup-guard/blob/main/docs/configuration.md): every option
+- [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md): versions, rights, the scratch server, limits
+- [Oracle Database](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md): versions, rights, how the files travel, limits, RMAN
+- Recovery to an exact moment: [PostgreSQL](https://github.com/adnannazir/backup-guard/blob/main/docs/point-in-time.md),
+  [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql-point-in-time.md)
+- [Restoring](https://github.com/adnannazir/backup-guard/blob/main/docs/restore.md): what to do when you need a backup, with and without this tool
+- [How it works](https://github.com/adnannazir/backup-guard/blob/main/docs/how-it-works.md): files, safety rules, what each test proves
+- [Monitoring](https://github.com/adnannazir/backup-guard/blob/main/docs/monitoring.md): metrics and Prometheus alert rules
+- [Upgrading from 0.1](https://github.com/adnannazir/backup-guard/blob/main/docs/upgrade-0.2.md)
+- [Security](https://github.com/adnannazir/backup-guard/blob/main/SECURITY.md), [Contributing](https://github.com/adnannazir/backup-guard/blob/main/CONTRIBUTING.md), [Changelog](https://github.com/adnannazir/backup-guard/blob/main/CHANGELOG.md)
 
 ## Roadmap
 
@@ -286,7 +298,7 @@ on their way. [The statements are here](docs/oracle.md#the-backup-user).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/adnannazir/backup-guard/blob/main/LICENSE).
 
 ---
 

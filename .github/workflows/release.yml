@@ -1,0 +1,121 @@
+name: Release
+
+# A tag like v0.6.1 publishes that version: the package on PyPI, the images on ghcr.io, and a
+# release here. A branch like release/0.6.1 does the same work, but publishes nothing.
+# CONTRIBUTING.md has the steps.
+on:
+  push:
+    tags: ["v*"]
+    branches: ["release/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    # The same version everywhere, and something to say about it.
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.look.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: look
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/backup_guard/__init__.py)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          grep -qxF "## $version" CHANGELOG.md
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  images:
+    needs: [version, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - postgres-14
+          - postgres-15
+          - postgres-16
+          - postgres-17
+          - postgres-18
+          - postgres-19
+          - mysql-8-0
+          - mysql-8-4
+          - mysql-9-7
+          - mysql-26-10
+          - mariadb-10-11
+          - mariadb-11-4
+          - mariadb-11-8
+          - mariadb-12-3
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run ARM programs, too
+        run: |
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          docker buildx create --use
+      - name: Build and try it on both kinds of machine
+        run: |
+          image=$(docker buildx bake --print "$TARGET" | jq -r ".target[\"$TARGET\"].tags[0]")
+          for platform in linux/amd64 linux/arm64; do
+            docker buildx bake --load --set "*.platform=$platform" "$TARGET"
+            tests/smoke-image.sh "$image" "$platform"
+          done
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx bake --push --set "*.platform=linux/amd64,linux/arm64" "$TARGET"
+
+  pypi:
+    needs: [version, images]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/backup-guard/${{ needs.version.outputs.version }}/
+    permissions:
+      id-token: write      # PyPI knows this workflow by its identity, so there is no password
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  release:
+    needs: [version, pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Release with the words of the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v title="## $VERSION" '$0 == title {inside = 1; next} /^## / {inside = 0} inside' \
+            CHANGELOG.md > notes.md
+          gh release create "v$VERSION" dist/* --verify-tag --title "backup-guard $VERSION" \
+            --notes-file notes.md

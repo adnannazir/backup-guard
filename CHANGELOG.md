@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.1
+
+**Installing takes one command.** The program itself works as in 0.6.0.
+
+### Added
+
+- `pip install "backup-guard[all]"`: the package is on [PyPI](https://pypi.org/project/backup-guard/).
+- Ready Docker images for x86-64 and ARM64, `ghcr.io/adnannazir/backup-guard`, with one tag for each
+  version of PostgreSQL, MySQL and MariaDB, and one for Oracle.
+
+### Changed
+
+- `docker build .` now takes the programs of PostgreSQL 19, which also save servers from 14 on. For
+  restore tests of physical backups, choose the version of your server with `PG_MAJOR`, as before.
+
 ## 0.6.0
 
 **Recovery to an exact moment** for MySQL and MariaDB. Configs work as before; `binlog: {}` turns it on.

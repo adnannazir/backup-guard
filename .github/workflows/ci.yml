@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:      # release.yml runs all of this first
 
 permissions:
   contents: read
@@ -23,6 +24,25 @@ jobs:
       - run: pip install -e '.[dev]'
       - run: ruff check .
       - run: ruff format --check .
+
+  package:
+    # What people get with pip: built, checked, and installed where nothing else is.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - run: tests/smoke-package.sh dist/*.whl
+      - run: tests/smoke-package.sh dist/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
 
   unit:
     # Everything that needs no server, on the oldest and the newest Python.

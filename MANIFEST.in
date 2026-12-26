@@ -1,0 +1,6 @@
+include CHANGELOG.md CONTRIBUTING.md SECURITY.md Dockerfile Dockerfile.mysql docker-bake.hcl
+graft docs
+graft demo
+graft examples
+graft tests
+global-exclude __pycache__ *.py[cod]

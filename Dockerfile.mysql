@@ -4,13 +4,18 @@
 # version as your server, or newer:
 #   docker build -f Dockerfile.mysql --build-arg CLIENT=mysql:8.4 -t backup-guard:mysql .
 #   docker build -f Dockerfile.mysql --build-arg CLIENT=mariadb:11.8 -t backup-guard:mariadb .
+# Ready images: ghcr.io/adnannazir/backup-guard, made from docker-bake.hcl
 ARG CLIENT=mysql:8.4
 ARG PYTHON_VERSION=3.12
 
 FROM ${CLIENT} AS client
-RUN mkdir -p /out/bin /out/lib && cd /usr/bin \
- && if [ -e mariadb-dump ]; then set -- mariadb mariadb-dump; else set -- mysql mysqldump; fi \
- && cp "$@" /out/bin/ \
+RUN mkdir -p /out/bin /out/lib /out/share/doc/database-client && cd /usr/bin \
+ && if [ -e mariadb-dump ]; then \
+      set -- mariadb mariadb-dump; licence=/usr/share/doc/mariadb-client/copyright; \
+    else \
+      set -- mysql mysqldump; licence=/usr/share/doc/mysql-community-server-minimal/LICENSE; \
+    fi \
+ && cp "$@" /out/bin/ && cp "$licence" /out/share/doc/database-client/ \
  && cp -L $(ldd "$1" | awk '/lib(ncurses|edit|bsd|md)\./ {print $3}') /out/lib/
 
 FROM python:${PYTHON_VERSION}-slim-trixie
@@ -20,7 +25,7 @@ LABEL org.opencontainers.image.source="https://github.com/adnannazir/backup-guar
 COPY --from=client /out/ /usr/local/
 RUN ldconfig
 
-COPY pyproject.toml README.md /build/
+COPY pyproject.toml README.md LICENSE /build/
 COPY src /build/src
 RUN python3 -m venv /opt/backup-guard \
  && /opt/backup-guard/bin/pip install --no-cache-dir '/build[all]' && rm -rf /build

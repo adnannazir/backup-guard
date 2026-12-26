@@ -43,7 +43,7 @@ spec:
             fsGroup: 999
           containers:
             - name: backup-guard
-              image: registry.example.com/backup-guard:16   # build it from this repo first
+              image: ghcr.io/adnannazir/backup-guard:postgres-16   # the version of your server
               args: ["run"]
               securityContext:
                 allowPrivilegeEscalation: false
