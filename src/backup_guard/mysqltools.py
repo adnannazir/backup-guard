@@ -314,10 +314,12 @@ def program(
         if stopped.is_set():
             raise ToolError(f"{name} was stopped after {timeout:g} seconds (timeout)")
         if code != 0:
-            text = error_text(errors)
+            text = error_text(errors, last=True)
             raise ToolError(f"{name} failed (exit {code}): {text[-2000:]}", text)
 
 
-def error_text(errors: IO[bytes], limit: int = 200_000) -> str:
-    errors.seek(0)
+def error_text(errors: IO[bytes], limit: int = 200_000, last: bool = False) -> str:
+    """What a program has said, from its beginning, or the last part of it."""
+    size = errors.seek(0, 2)
+    errors.seek(max(0, size - limit) if last else 0)
     return mask(errors.read(limit).decode(errors="replace").strip())

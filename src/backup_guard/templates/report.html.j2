@@ -52,7 +52,7 @@
   {% endif %}
 
   {% for kind, tiles in kinds %}
-  <h2>{{ 'Database dumps' if kind.kind == 'logical' else 'Whole-cluster copies' }}</h2>
+  <h2>{{ 'Database dumps' if kind.kind == 'logical' else 'Copies of the whole server' }}</h2>
   <div class="tiles">
     {% for t in tiles %}
     <div class="tile {{ t.state }}"><div class="muted">{{ t.label }}</div><div class="figure">{{ t.figure }}</div><div class="muted">{{ t.note }}</div></div>

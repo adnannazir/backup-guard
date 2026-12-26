@@ -9,6 +9,7 @@ name: backup-guard-demo-mysql
 services:
   source-db:
     image: mysql:8.4
+    command: ["--plugin-load-add=mysql_clone.so"]      # for copies of the whole server
     environment:
       MYSQL_ROOT_PASSWORD: demo-source-password
     volumes:

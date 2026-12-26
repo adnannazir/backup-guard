@@ -26,10 +26,10 @@ from .manifest import Run, from_iso, iso, utcnow
 from .moment import Snapshot, committed_after_all, compare, record_moment, stop_before
 from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
 from .physical_test import (
-    COPY_PREFIX,
     TemporaryServer,
     check_can_run,
     copy_endpoint,
+    copy_prefix,
     find_bin_dir,
     find_superuser,
     isolate,
@@ -174,7 +174,7 @@ def run_recovery_test(cfg: Config, run: Run, arrival: float = ARRIVAL) -> dict[s
     bin_dir = find_bin_dir(major, rt.bin_dir)
     work = rt.work_dir or cfg.backup.storage
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
-    remove_leftovers(work)
+    remove_leftovers(work, cfg.backup.storage)
     need = int(run.data.get("cluster_bytes", 0) * 1.2) + 512 * 1024**2
     if (free := shutil.disk_usage(work).free) < need:
         raise RestoreTestError(
@@ -201,7 +201,7 @@ def run_recovery_test(cfg: Config, run: Run, arrival: float = ARRIVAL) -> dict[s
     except WalError as exc:
         raise RestoreTestError(str(exc)) from exc
     _wait_for(cfg, parse_lsn(moment["lsn"]), arrival)
-    root = Path(tempfile.mkdtemp(prefix=COPY_PREFIX, dir=work))
+    root = Path(tempfile.mkdtemp(prefix=copy_prefix(cfg.backup.storage), dir=work))
     try:
         databases = _recover(cfg, run, moment, root, bin_dir)
     except WalError as exc:

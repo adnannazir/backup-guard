@@ -177,6 +177,16 @@ def _grants(conn: Any) -> list[str]:
     return grants
 
 
+def rights_everywhere(grants: list[str]) -> set[str]:
+    """What an account may do ON *.*."""
+    held: set[str] = set()
+    for grant in grants:
+        match = _GRANT.match(grant)
+        if match and match[1] == "GRANT" and match[3] == match[4] == "*":
+            held |= {right.strip() for right in match[2].split(",")}
+    return held
+
+
 def _covers(pattern: str, database: str) -> bool:
     """In a grant, % and _ are wildcards, unless there is a backslash in front of them."""
     text = pattern[1:-1].replace("``", "`")
@@ -896,7 +906,7 @@ class MySQL(Engine):
 
     def tool_findings(self, cfg: Config) -> list[Finding]:
         found: list[Finding] = []
-        for kind in ("dump", "client"):
+        for kind in ("dump", "client") if cfg.logical else ():
             try:
                 path = find_program(kind, self.mariadb)
                 version = ".".join(map(str, program_version(path, self.mariadb)))
@@ -912,7 +922,7 @@ class MySQL(Engine):
         except Exception as exc:
             return [(False, f"cannot connect to source: {mask(str(exc)).strip()}")]
         found: list[Finding] = [(True, f"source {source.describe()} is {self.title} {text}")]
-        if shutil.which("mariadb-dump" if self.mariadb else "mysqldump"):
+        if cfg.logical and shutil.which("mariadb-dump" if self.mariadb else "mysqldump"):
             try:
                 self.check_client(version)
             except ToolError as exc:
@@ -920,29 +930,41 @@ class MySQL(Engine):
         names = cfg.source.databases
         if names == "all":
             names = self.databases(source, cfg.source.exclude)
-        args = cfg.backup.mysqldump_args
         with source.connect() as conn:
             grants = _grants(conn)
-            lacking = {db: missing_rights(grants, db, args) for db in names}
-            for db, missing in lacking.items():
-                if missing:
-                    found.append((False, f"{cfg.source.user} needs for {db}: {', '.join(missing)}"))
-            if not any(lacking.values()):
-                found.append((True, f"the backup user may read all of {len(names)} database(s)"))
-            if not self.mariadb and query(conn, "select @@global.max_execution_time")[0][0]:
-                if program_version(find_program("dump", False), False) < (8, 4):
-                    text = "max_execution_time of the server also stops mysqldump before 8.4"
-                    found.append((False, f"{text}; use a newer one, or long dumps will fail"))
-            for db in names:
-                if floats := query(conn, _FLOATS, db):
-                    what = f"{len(floats)} FLOAT column(s) of {db}, first {'.'.join(floats[0])}"
-                    found.append((True, f"{what}: {self.title}'s dump keeps 6 digits of them"))
-                odd = [n for n, engine, _ in list_tables(conn, db) if engine not in _TRANSACTIONAL]
-                if odd:
-                    what = f"{len(odd)} table(s) of {db} are not InnoDB, for example {odd[0]}"
-                    found.append((False, f"{what}: they may change while they are saved"))
+            if cfg.logical:
+                found += self._dump_findings(cfg, conn, grants, names)
             if cfg.binlog:
                 found += self._binlog_findings(cfg, conn, grants, names)
+            if cfg.physical:
+                from .mysql_physical import findings
+
+                found += findings(cfg, conn)
+        return found
+
+    def _dump_findings(
+        self, cfg: Config, conn: Any, grants: list[str], names: list[str]
+    ) -> list[Finding]:
+        args = cfg.backup.mysqldump_args
+        found: list[Finding] = []
+        lacking = {db: missing_rights(grants, db, args) for db in names}
+        for db, missing in lacking.items():
+            if missing:
+                found.append((False, f"{cfg.source.user} needs for {db}: {', '.join(missing)}"))
+        if not any(lacking.values()):
+            found.append((True, f"the backup user may read all of {len(names)} database(s)"))
+        if not self.mariadb and query(conn, "select @@global.max_execution_time")[0][0]:
+            if program_version(find_program("dump", False), False) < (8, 4):
+                text = "max_execution_time of the server also stops mysqldump before 8.4"
+                found.append((False, f"{text}; use a newer one, or long dumps will fail"))
+        for db in names:
+            if floats := query(conn, _FLOATS, db):
+                what = f"{len(floats)} FLOAT column(s) of {db}, first {'.'.join(floats[0])}"
+                found.append((True, f"{what}: {self.title}'s dump keeps 6 digits of them"))
+            odd = [n for n, engine, _ in list_tables(conn, db) if engine not in _TRANSACTIONAL]
+            if odd:
+                what = f"{len(odd)} table(s) of {db} are not InnoDB, for example {odd[0]}"
+                found.append((False, f"{what}: they may change while they are saved"))
         return found
 
     def _binlog_findings(
@@ -972,11 +994,7 @@ class MySQL(Engine):
         return found
 
     def _binlog_rights(self, grants: list[str]) -> list[str]:
-        held: set[str] = set()
-        for grant in grants:
-            match = _GRANT.match(grant)
-            if match and match[1] == "GRANT" and match[3] == match[4] == "*":
-                held |= {right.strip() for right in match[2].split(",")}
+        held = rights_everywhere(grants)
         if "ALL PRIVILEGES" in held:
             return []
         options = (

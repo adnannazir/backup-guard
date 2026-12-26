@@ -33,6 +33,17 @@ restore_test:
       database: shop
       sql: select count(*) = 0 from products where price < 0
 
+# Also copy the whole server, start that copy and look inside.
+physical:
+  every: 10m
+  retention: {keep_last: 2, daily: 1, weekly: 0, monthly: 0}
+  restore_test:
+    every: 10m
+    checks:
+      - name: orders are readable
+        database: shop
+        sql: select count(*) > 0 from orders
+
 # Receive every change, and prove that the databases can be brought to one exact moment.
 binlog: {restore_test_every: 10m}
 

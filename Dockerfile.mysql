@@ -1,7 +1,8 @@
-# backup-guard image for MySQL and MariaDB: their client programs + Python.
+# backup-guard image for MySQL and MariaDB: their programs + Python.
 #
-# The client programs come from the official image of the database, which has to be of the same
-# version as your server, or newer:
+# The programs come from the official image of the database: the clients that make and load dumps,
+# and the server, which physical backups need. It has to be of the same version as your server; for
+# dumps alone, a newer one will do.
 #   docker build -f Dockerfile.mysql --build-arg CLIENT=mysql:8.4 -t backup-guard:mysql .
 #   docker build -f Dockerfile.mysql --build-arg CLIENT=mariadb:11.8 -t backup-guard:mariadb .
 # Ready images: ghcr.io/adnannazir/backup-guard, made from docker-bake.hcl
@@ -9,20 +10,33 @@ ARG CLIENT=mysql:8.4
 ARG PYTHON_VERSION=3.12
 
 FROM ${CLIENT} AS client
-RUN mkdir -p /out/bin /out/lib /out/share/doc/database-client && cd /usr/bin \
- && if [ -e mariadb-dump ]; then \
-      set -- mariadb mariadb-dump; licence=/usr/share/doc/mariadb-client/copyright; \
+RUN set -e; mkdir -p /out/usr/local/bin /out/usr/local/lib /out/usr/local/share/doc/database-client; \
+    cd /usr/bin; \
+    if [ -e mariadb-dump ]; then \
+      set -- mariadb mariadb-dump mariadb-backup; licence=/usr/share/doc/mariadb-client/copyright; \
+      server=/usr/sbin/mariadbd; share=/usr/share/mariadb; \
+      [ -d $share/english ] || share=/usr/share/mysql; \
+      cp --parents /usr/lib/mysql/plugin/*.so /out; \
     else \
       set -- mysql mysqldump; licence=/usr/share/doc/mysql-community-server-minimal/LICENSE; \
-    fi \
- && cp "$@" /out/bin/ && cp "$licence" /out/share/doc/database-client/ \
- && cp -L $(ldd "$1" | awk '/lib(ncurses|edit|bsd|md)\./ {print $3}') /out/lib/
+      server=/usr/sbin/mysqld; share=$(ls -d /usr/share/mysql-[0-9]*); \
+      cp -a --parents /usr/lib64/mysql/private /out; \
+      cp --parents $(ls /usr/lib64/mysql/plugin/*.so \
+        | grep -vE '_client|_rest_service|telemetry|memcached|innodb_engine|example') /out; \
+    fi; \
+    cp "$@" /out/usr/local/bin/; cp "$licence" /out/usr/local/share/doc/database-client/; \
+    cp -r --parents $server $share/english $share/charsets /out; \
+    cp -L $(ldd "$1" $server $(ls /usr/lib64/mysql/plugin/group_replication.so 2>/dev/null) \
+      | awk '/lib(ncurses|edit|bsd|md|aio|uring|gcrypt|gpg-error)[.-]/ {print $3} \
+             /lib(tirpc|gssapi_krb5|krb5|krb5support|k5crypto|com_err|keyutils)[.-]/ {print $3}' \
+      | sort -u) \
+      /out/usr/local/lib/
 
 FROM python:${PYTHON_VERSION}-slim-trixie
 LABEL org.opencontainers.image.source="https://github.com/adnannazir/backup-guard" \
       org.opencontainers.image.licenses="MIT"
-# The two programs, and the few libraries that the Python image does not have.
-COPY --from=client /out/ /usr/local/
+# The programs, and the few libraries that the Python image does not have.
+COPY --from=client /out/ /
 RUN ldconfig
 
 COPY pyproject.toml README.md LICENSE /build/

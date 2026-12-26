@@ -8,7 +8,8 @@ received and the [recovery test](point-in-time.md#how-it-is-checked) is due, tha
 1. **Back up.** Each database is dumped into a `.partial` folder. Rows are counted in the same
    snapshot that `pg_dump` uses, while the output of `mysqldump` passes by, or by Data Pump itself,
    so the numbers describe exactly what is in the dump. When a physical backup is due, `pg_basebackup` copies the
-   cluster.
+   cluster, or [MySQL or MariaDB](mysql.md#copies-of-the-whole-server) its whole server. Those copies
+   are started once before the run counts as good.
 2. **Verify.** Files are forced to disk, hashed and read back. The folder gets its final name only
    when everything is written, so half a backup never looks like a whole one.
 3. **Look at older backups again.** Any that were not checked for a week are read again, to find
@@ -30,6 +31,7 @@ received and the [recovery test](point-in-time.md#how-it-is-checked) is due, tha
   2026-12-15T021500Z/          a physical run
     manifest.json
     base.tar.gz  pg_wal.tar.gz  backup_manifest
+    data.tar.gz                or, for MySQL and MariaDB, the whole data directory
   wal/7360000000000000000/     WAL of one cluster, named after its system identifier
     000000010000000000000005.gz
     incoming/                  what is being received, by pg_receivewal
@@ -81,7 +83,7 @@ checked with the server's identity, not its address. For each database:
 
 Ownership and grants are not restored in the test, because the users do not exist there.
 
-**Physical backups** are unpacked on the machine where backup-guard runs and started there. The copy
+**Physical backups of PostgreSQL** are unpacked on the machine where backup-guard runs and started there. The copy
 gets a configuration of its own: no network, no WAL archiving, no replication, no preloaded
 libraries, and its tablespaces in new folders. Then:
 
@@ -92,11 +94,21 @@ libraries, and its tablespaces in new folders. Then:
 
 This needs the server programs of the same major version, and free space for the unpacked cluster.
 
+**Physical backups of MySQL and MariaDB** are unpacked and started in the same way: on a private socket,
+with no network, no events, no replication and no binary log, and with none of the original
+configuration. Then:
+
+- the archive matches its checksum and holds as many files and bytes as when it was made
+- the server opens the copy, and every database is there
+- `CHECK TABLE` finds every table good, which reads all pages and indexes
+- your SQL checks return true, and the server stops in good order
+
 **The WAL** gets a test of its own: a copy is recovered to one exact position, and every table must
 have the rows that it had on the server at that position. See
 [Recovery to an exact moment](point-in-time.md#how-it-is-checked).
 
-**The binary log** of MySQL and MariaDB is tested in the same way, on the scratch server. See
+**The binary log** of MySQL and MariaDB is tested in the same way, on the scratch server or with a
+physical backup. See
 [MySQL and MariaDB: recovery to an exact moment](mysql-point-in-time.md#how-it-is-checked).
 
 **What no test proves:** that the data was right before the backup. Use SQL checks for facts you

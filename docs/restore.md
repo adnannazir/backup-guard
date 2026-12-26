@@ -40,6 +40,8 @@ compares tables, row counts, indexes and constraints with what the source had.
 
 ## The whole server from a physical backup
 
+This is about PostgreSQL. For MySQL and MariaDB, see [Restoring a copy](mysql.md#restoring-a-copy).
+
 Fastest when everything is lost. You need the same major version of PostgreSQL and the same kind
 of machine (CPU architecture, and an operating system with the same locales).
 

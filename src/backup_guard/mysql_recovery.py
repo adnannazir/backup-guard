@@ -1,5 +1,7 @@
 """Recovery of a MySQL or MariaDB server to an exact moment.
 
+From dumps:
+
 1. Read the binary log after the backup once, from beginning to end, without touching any server.
    That tells whether it reaches the chosen moment, and whether anything in it cannot be replayed.
 2. Load the dumps into an empty server.
@@ -7,6 +9,9 @@
 
 The databases keep their names, because statements in the log use them. So the target has to be a
 server without databases of its own, and is never the one that the backup comes from.
+
+From a physical backup, step 2 is not needed: the log is replayed on a server that was started on
+the unpacked copy, for everything in it from one position on. See mysql_physical_test.py.
 """
 
 from __future__ import annotations
@@ -49,19 +54,31 @@ _LARGEST_PACKET = 1024**3
 
 def consistent_at(run: Run) -> datetime | None:
     """The first moment that every database of this backup can be recovered to."""
+    if run.type == "physical":
+        return from_iso((run.data.get("binlog") or {}).get("at"))
     times = [f["binlog"].get("at") for f in run.files if f.get("binlog")]
     return max(map(from_iso, times)) if times and all(times) else None
 
 
-def choose_run(runs: list[Run], goal: Goal) -> Run | None:
-    """The newest good backup from before the goal."""
+def marks_of(run: Run) -> dict[str, Mark]:
+    """The position of each database in this backup."""
+    if run.type == "physical":  # the whole server, at one moment
+        mark = run_mark(run)
+        return dict.fromkeys(run.data.get("databases") or [], mark) if mark else {}
+    return dump_marks(run)
+
+
+def choose_run(runs: list[Run], goal: Goal, kind: str = "logical") -> Run | None:
+    """The newest good backup of this kind from before the goal."""
     for run in reversed(runs):
-        marks = dump_marks(run)
-        if run.type != "logical" or not is_good(run) or not run_mark(run) or unplaced(run):
+        marks = marks_of(run)
+        if run.type != kind or not is_good(run) or not run_mark(run) or unplaced(run):
             continue
         if goal.time and (ready := consistent_at(run)) and ready > goal.time:
             continue
-        if goal.position and any(goal.position < m.position for m in marks.values()):
+        if goal.position and any(
+            goal.position < m.position for m in (run_mark(run), *marks.values())
+        ):
             continue
         return run
     return None
@@ -125,7 +142,7 @@ def make_plan(
     `covered_until` is the time up to which the archive is known to hold everything.
     """
     first = run_mark(run)
-    marks = dump_marks(run)
+    marks = marks_of(run)
     known = ", ".join(sorted(marks)) or "none"
     if unknown := [name for name in databases or [] if name not in marks]:
         raise BinlogError(f"{unknown[0]} is not in backup {run.run_id}; it holds: {known}")
@@ -135,7 +152,7 @@ def make_plan(
             "busy for a read lock. Start from another backup, or choose the other databases"
         )
     chosen = {n: m for n, m in marks.items() if not databases or n in databases}
-    if not chosen:
+    if not chosen and run.type != "physical":
         raise BinlogError(f"backup {run.run_id} has no dump that knows its position")
     series = find_series(folder, first)
     if series is None:
@@ -160,6 +177,11 @@ def _check_goal(run: Run, goal: Goal, marks: dict[str, Mark]) -> None:
         raise BinlogError(
             f"backup {run.run_id} was made at {iso(ready)}, after {goal}; start from an older one"
         )
+    if run.type == "physical" and goal.position and goal.position < run_mark(run).position:
+        raise BinlogError(
+            f"{goal} is before backup {run.run_id} ({run_mark(run).position}); start from an "
+            "older one"
+        )
     late = [n for n, m in marks.items() if goal.position and goal.position < m.position]
     if late:
         raise BinlogError(
@@ -180,7 +202,7 @@ def _check_reach(plan: Plan, folder: Path, covered_until: datetime | None) -> No
         why = ""
     if found.found:
         return
-    if reached < max(m.position for m in plan.marks.values()):
+    if reached < max([plan.start, *(m.position for m in plan.marks.values())]):
         raise BinlogError(f"the binary log ends at {reached}, before the backup does{why}")
     if goal.position and reached < goal.position:
         raise BinlogError(f"the binary log ends at {reached}, before {goal}{why}")
@@ -312,20 +334,31 @@ def recover(
             if left == {name: views for name, views in waiting.items() if views}:
                 break
             waiting = left
-        with server.connect() as conn:
-            sink = ServerSink(conn, plan.mariadb, before_create)
-            stop = Goal(position=plan.found.end or plan.start)
-            try:
-                result = Replayer(plan.series, plan.selection(), sink, plan.mariadb).run(
-                    plan.start, stop
-                )
-            except mysql_errors() as exc:
-                raise BinlogError(f"the server refused a part of the log: {explain(exc)}") from exc
-        views = [f"{name}.{view}" for name, found in waiting.items() for view in found]
-        with server.connect() as conn:
-            events = query(
-                conn, "select count(*) from information_schema.events where status = 'ENABLED'"
-            )[0][0]
+        done = _replay(plan, server, before_create)
+    views = [f"{name}.{view}" for name, found in waiting.items() for view in found]
+    return Recovered(done.result, [*views, *done.views], done.events)
+
+
+def replay(plan: Plan, server: Endpoint) -> Recovered:
+    """Replay the log on a server that has all databases of the backup already."""
+    with _made_ready(server):
+        return _replay(plan, server, lambda name: None)
+
+
+def _replay(plan: Plan, server: Endpoint, before_create: Callable[[str], None]) -> Recovered:
+    with server.connect() as conn:
+        sink = ServerSink(conn, plan.mariadb, before_create)
+        stop = Goal(position=plan.found.end or plan.start)
+        try:
+            result = Replayer(plan.series, plan.selection(), sink, plan.mariadb).run(
+                plan.start, stop
+            )
+        except mysql_errors() as exc:
+            raise BinlogError(f"the server refused a part of the log: {explain(exc)}") from exc
+    with server.connect() as conn:
+        events = query(
+            conn, "select count(*) from information_schema.events where status = 'ENABLED'"
+        )[0][0]
     if (result.transactions, result.statements) != (
         plan.found.transactions,
         plan.found.statements,
@@ -334,7 +367,7 @@ def recover(
             f"replayed {result.transactions} transaction(s) instead of {plan.found.transactions}: "
             "the archive has changed meanwhile"
         )
-    return Recovered(result, [*views, *sink.left_out], int(events))
+    return Recovered(result, sink.left_out, int(events))
 
 
 def restore_server(

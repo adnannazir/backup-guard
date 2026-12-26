@@ -54,7 +54,7 @@ def _scratch(cfg: Config) -> list[Finding]:
             older = f"the scratch server ({text}) is older than the source ({source_text})"
             found.append((False, f"{older}; restores may fail"))
         found += engine.scratch_findings(source, target)
-        if cfg.binlog and cfg.recovery_test_every:
+        if cfg.binlog and cfg.recovery_test_every and "logical" in cfg.moment_kinds:
             found += _room_for_recovery(cfg)
         return found
     except Exception as exc:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -50,6 +51,9 @@ from .engine import Finding, engine_for
 from .lock import LockBusy
 from .manifest import Run, find_run, is_good, list_runs, utcnow
 from .metrics import render_metrics, serve
+from .mysql_physical import layout, program_for
+from .mysql_physical_test import restore_folder
+from .physical import ArchiveError
 from .receiver import receiver_for, receiving
 from .recovery import Goal, choose_run, parse_moment
 from .remote import RemoteError, RemoteStore, fetch_binlog, fetch_wal
@@ -339,19 +343,20 @@ def restore_test(
     exact = wal or binlog
     if exact:
         _need_log(cfg, wal, binlog)
-        wanted = "physical" if wal else "logical"
-        if remote or kind not in (None, wanted):
-            raise click.UsageError(f"--{'wal' if wal else 'binlog'} needs local {wanted} backups")
-        kind = wanted
+        if remote:
+            raise click.UsageError(f"--{'wal' if wal else 'binlog'} needs local backups")
+        if wal and kind == "logical":
+            raise click.UsageError("--wal needs physical backups")
     if run_id and not kind:
         kind = next((r.type for r in _runs(cfg) if r.run_id == run_id), None)
-    kind = _kind(cfg, kind)
+    if not exact:
+        kind = _kind(cfg, kind)
     if kind == "logical" and not cfg.restore_test:
         _fail("restore_test is not configured", EXIT_CONFIG)
 
     def work() -> Event:
         if exact:
-            return do_recovery_test(cfg, run_id)
+            return do_recovery_test(cfg, run_id, kind)
         if remote:
             return do_remote_test(cfg, kind, run_id)
         return do_restore_test(cfg, run_id, kind)
@@ -442,6 +447,7 @@ def restore(
 @click.option("--to-time", metavar="TIME", help="Recover to '2026-12-25 14:05:00+01:00'.")
 @click.option("--to-lsn", metavar="LSN", help="Recover to a position in the WAL, like 1/6F2A0C8.")
 @click.option("--to-name", metavar="NAME", help="Recover to a pg_create_restore_point().")
+@click.option("--to-position", metavar="FILE:POS", help="MySQL, MariaDB: recover to a position.")
 @click.option("--to-latest", is_flag=True, help="Recover everything that has been received.")
 @click.option("--timeline", type=click.IntRange(1), help="Follow this one (default: the newest).")
 @click.option("--pause", is_flag=True, help="Stay read-only at that moment, to look around first.")
@@ -451,9 +457,14 @@ def restore(
     help="Folder with the WAL (default: the folder `wal` next to the backup).",
 )
 @click.option(
+    "--binlog-dir",
+    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    help="Folder with the binary log (default: the folder `binlog` next to the backup).",
+)
+@click.option(
     "--bin-dir",
     type=click.Path(path_type=Path, exists=True, file_okay=False),
-    help="Folder with the PostgreSQL programs of the backup's version.",
+    help="Folder with the server programs of the backup's version.",
 )
 @from_option
 @force_option
@@ -466,20 +477,38 @@ def restore_cluster_command(
     to_time: str | None,
     to_lsn: str | None,
     to_name: str | None,
+    to_position: str | None,
     to_latest: bool,
     timeline: int | None,
     pause: bool,
     wal_dir: Path | None,
+    binlog_dir: Path | None,
     bin_dir: Path | None,
     folder: Path | None,
     force: bool,
 ) -> None:
     """Unpack a physical backup into an empty folder, ready to start.
 
-    With one of the --to options, PostgreSQL goes on from there to the moment you choose, using
-    the WAL that `receive-wal` or `schedule` has received. Without RUN_ID, the newest backup from
-    before that moment is taken.
+    With one of the --to options, it goes on from there to the moment you choose, using the WAL or
+    the binary log that `schedule` has received. Without RUN_ID, the newest backup from before that
+    moment is taken. PostgreSQL does this when it starts; for MySQL and MariaDB, it is done here.
     """
+    known = _choose_run(ctx, run_id, folder, "physical") if run_id or folder else None
+    if (known.data.get("engine") if known else ctx.cfg.source.engine) in ("mysql", "mariadb"):
+        if mapping or to_lsn or to_name or timeline or pause or wal_dir:
+            raise click.UsageError(
+                "--tablespace, --to-lsn, --to-name, --timeline, --pause and --wal-dir are for "
+                "PostgreSQL"
+            )
+        until = (
+            _server_goal(to_time, to_position, to_latest)
+            if to_time or to_position or to_latest
+            else None
+        )
+        _restore_copy(ctx, known, data_dir, until, binlog_dir, bin_dir, folder, force)
+        return
+    if to_position or binlog_dir:
+        raise click.UsageError("--to-position and --binlog-dir are for MySQL and MariaDB")
     goal = _goal(to_time, to_lsn, to_name, to_latest, timeline)
     if pause and (goal is None or to_latest):
         raise click.UsageError("--pause needs --to-time, --to-lsn or --to-name")
@@ -527,6 +556,72 @@ def restore_cluster_command(
         + (_PAUSED if pause else "")
     )
 
+
+def _restore_copy(
+    ctx: Ctx,
+    chosen: Run | None,
+    data_dir: Path,
+    goal: ServerGoal | None,
+    binlog_dir: Path | None,
+    bin_dir: Path | None,
+    folder: Path | None,
+    force: bool,
+) -> None:
+    """restore-cluster for MySQL and MariaDB."""
+    if chosen is None:
+        if goal:
+            chosen = mysql_recovery.choose_run(_runs(ctx.cfg), goal, "physical")
+            if chosen is None:
+                _fail(f"no good physical backup that knows its position was made before {goal}")
+        else:
+            chosen = _choose_run(ctx, None, None, "physical")
+    if chosen.type != "physical":
+        _fail(f"{chosen.run_id} is a logical backup; use restore or restore-server")
+    bin_dir = bin_dir or (None if folder else _bin_dir(ctx.cfg))
+    known = re.match(r"[\d.]+", str(chosen.data.get("server_version")))
+    version = known[0] if known else "of the original version"
+    try:
+        refuse_bad(chosen, force)
+        settings = layout(chosen)
+        plan = None
+        if goal:
+            archive = mysql_recovery.find_archive(chosen, binlog_dir)
+            covered = None if folder else binlog_covered_until(ctx.cfg)
+            click.echo(f"looking for {goal} in the binary log after backup {chosen.run_id}")
+            plan = mysql_recovery.make_plan(chosen, archive, goal, covered_until=covered)
+            for line in plan.lines:
+                click.echo(f"✓ {line}")
+            version = program_for(chosen, bin_dir).text  # it opens the files, and may be newer
+        lines = restore_folder(
+            chosen,
+            data_dir,
+            plan=plan,
+            bin_dir=bin_dir,
+            step=lambda text: click.echo(f"✓ {text}"),
+        )
+    except (RestoreError, ToolError, ArchiveError, BinlogError, OSError) as exc:
+        _fail(str(exc))
+    for line in lines:
+        click.echo(f"✓ {line}")
+    title = engine_for(chosen.data["engine"]).title
+    alone = "skip_slave_start" if title == "MariaDB" else "skip_replica_start"
+    layout_lines = "".join(f"       {name} = {value}\n" for name, value in settings.items())
+    click.echo(
+        f"\nBefore you start {title} on {data_dir}:\n"
+        f"  1. Use {title} {version}, or a newer one of the same series. Its user, mostly mysql,\n"
+        f"     has to own the folder: chown -R mysql: {data_dir}\n"
+        f"  2. These have to be in its configuration, unless they are the defaults:\n"
+        f"{layout_lines}"
+        "  3. If the original server may still be running, or was a replica itself, start with\n"
+        f"     {alone} and event_scheduler = OFF, so the two don't disturb each other.\n"
+        "  4. Accounts and passwords are those of the original server"
+        + (", as of the backup" if plan else "")
+        + ".\n"
+        + (_EMPTY.format(", ".join(empty)) if (empty := chosen.data.get("empty_tables")) else "")
+    )
+
+
+_EMPTY = "  5. Tables that are not InnoDB have come back empty: {}\n"
 
 _AFTERWARDS = """
      It replays the WAL first. The server log says when it has arrived ("recovery stopping") and
@@ -613,6 +708,8 @@ def restore_server_command(
         engine = engine_for(chosen.data.get("engine"))
         if engine.name not in ("mysql", "mariadb"):
             _fail(f"{chosen.run_id} is a {engine.title} backup; use restore or restore-cluster")
+        if chosen.type != "logical":
+            _fail(f"{chosen.run_id} is a physical backup; use restore-cluster")
         endpoint = engine.target(server, password_env)
         archive = mysql_recovery.find_archive(chosen, binlog_dir)
         covered = None if folder else binlog_covered_until(ctx.cfg)
@@ -684,7 +781,7 @@ def push(ctx: Ctx, run_id: str | None) -> None:
     help="File with the age or SSH secret key.",
 )
 @click.option("--wal", is_flag=True, help="Also the WAL after it, for restore-cluster --to-...")
-@click.option("--binlog", is_flag=True, help="Also the binary log, for restore-server.")
+@click.option("--binlog", is_flag=True, help="Also the binary log, to recover to a moment.")
 @kind_option
 @pass_ctx
 def fetch(
@@ -699,7 +796,7 @@ def fetch(
     """Download an off-site backup (default: the newest), decrypt it and verify it."""
     if wal and kind == "logical":
         raise click.UsageError("WAL goes with physical backups")
-    kind = "physical" if wal else "logical" if binlog else kind
+    kind = "physical" if wal else kind
     cfg = ctx.cfg
     try:
         store = RemoteStore(cfg)

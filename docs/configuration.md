@@ -60,9 +60,10 @@ A standby works as a source, for dumps and for physical backups.
 | `block_ddl` | `false` | MySQL and MariaDB: `CREATE`, `ALTER` and `DROP` wait on the whole server while a database is dumped. See [MySQL and MariaDB](mysql.md#changes-to-tables-during-a-dump) |
 | `pg_dump_args` | `[]` | Extra arguments for every `pg_dump`, e.g. `["--exclude-table-data=audit.*"]`. Arguments that would leave out all data or change the format are refused |
 
-## `physical` (optional): copies of the whole cluster
+## `physical` (optional): copies of the whole server
 
-PostgreSQL only.
+For PostgreSQL with `pg_basebackup`, for [MySQL and MariaDB](mysql.md#copies-of-the-whole-server) with their
+own ways. Not for Oracle.
 
 Leave the section out to take none. `physical: {}` turns it on with the defaults.
 
@@ -70,14 +71,15 @@ Leave the section out to take none. `physical: {}` turns it on with the defaults
 | --- | --- | --- |
 | `every` | `1w` | `run` takes one when the last good one is this old |
 | `compress` | `6` | gzip level, `0` for none |
-| `checkpoint` | `spread` | `fast` starts at once, with a burst of writes on the server |
-| `max_rate` | none | Limit per second, e.g. `50M` |
+| `checkpoint` | `spread` | PostgreSQL only. `fast` starts at once, with a burst of writes on the server |
+| `max_rate` | none | Limit per second, e.g. `50M`. Not for MariaDB |
 | `timeout` | `2d` | Stop a copy that runs longer |
 | `retention` | `{keep_last: 2, daily: 0, weekly: 4, monthly: 0}` | Same keys as `retention` below |
 | `restore_test` | on | See the next table |
-| `wal` | off | Also receive all WAL. See the table after the next one |
+| `wal` | off | PostgreSQL only: also receive all WAL. See the table after the next one |
+| `empty_tables` | `[]` | MySQL only: tables that are not InnoDB, like `[shop.cache, "old.*"]`, and may come back without their rows. Any other such table makes the backup fail |
 
-The user needs the `REPLICATION` attribute, a `replication` line in `pg_hba.conf`, and two free
+For PostgreSQL, the user needs the `REPLICATION` attribute, a `replication` line in `pg_hba.conf`, and two free
 `max_wal_senders`.
 
 `physical.restore_test`:
@@ -86,10 +88,10 @@ The user needs the `REPLICATION` attribute, a `replication` line in `pg_hba.conf
 | --- | --- | --- |
 | `enabled` | `true` | Needs the server programs of the same major version on this machine |
 | `every` | `1w` | |
-| `work_dir` | the storage folder | Where the copy is unpacked. Needs room for the uncompressed cluster |
-| `bin_dir` | found by itself | Folder with `postgres`, `pg_ctl`, `pg_verifybackup`, `pg_checksums`, `pg_controldata` and `pg_waldump` |
-| `start_timeout` | `30m` | Time allowed for replaying the WAL |
-| `timeout` | `1d` | Limit for each checking program |
+| `work_dir` | the storage folder | Where the copy is unpacked, and where MySQL and MariaDB are copied to at first. Needs room for the uncompressed server |
+| `bin_dir` | found by itself | Folder with `postgres`, `pg_ctl`, `pg_verifybackup`, `pg_checksums`, `pg_controldata` and `pg_waldump`; or with `mysqld`; or with `mariadbd` and `mariadb-backup` |
+| `start_timeout` | `30m` | Time allowed for the copy to open, with the WAL that it replays |
+| `timeout` | `1d` | Limit for each checking program, or for checking all tables of MySQL or MariaDB |
 | `checks` | `[]` | SQL checks, as below |
 
 `physical.wal` receives the WAL all the time, so you can

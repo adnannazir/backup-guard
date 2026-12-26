@@ -1,7 +1,7 @@
 # Every image that is published. To build one of them here:
 #   docker buildx bake --load postgres-17
 # The version comes from the environment, and without it the tags have none:
-#   VERSION=0.6.1 docker buildx bake --print
+#   VERSION=0.7.0 docker buildx bake --print
 
 variable "VERSION" { default = "" }
 variable "REPOSITORY" { default = "ghcr.io/adnannazir/backup-guard" }

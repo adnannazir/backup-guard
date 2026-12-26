@@ -34,7 +34,15 @@ start() {
     -e MYSQL_ROOT_PASSWORD=$password -e MARIADB_ROOT_PASSWORD=$password "$server" "$@" >/dev/null
 }
 # The source writes a binary log, as most real servers do. A scratch server needs none.
-start source --log-bin=binlog --server-id=1
+set_up="--log-bin=binlog --server-id=1"
+case $server in
+  # One of them stores its files in another way, which a copy has to notice.
+  mariadb:11.4*)
+    set_up="$set_up --innodb-page-size=8k --innodb-data-file-path=ibdata1:12M;ibdata2:12M:autoextend"
+    ;;
+esac
+# shellcheck disable=SC2086  # several words
+start source $set_up
 case $server in
   mysql*) start scratch --skip-log-bin ;;
   *)
@@ -49,8 +57,10 @@ docker run -d --name "$net-s3" --network "$net" --network-alias s3 \
   -v "$PWD/demo/s3.demo.json:/etc/s3.json:ro" chrislusf/seaweedfs:latest \
   server -s3 -s3.config=/etc/s3.json -dir=/data >/dev/null
 
-docker run --rm --network "$net" -v "$PWD:/src:ro" -v "$tools:/tools:ro" -w /tmp --user 0 --entrypoint sh \
-  -e PYTHONPATH=/src/src -e PYTHONDONTWRITEBYTECODE=1 \
+# The files of the source are there as well, because mariadb-backup reads them.
+docker run --rm --network "$net" --volumes-from "$net-source:ro" \
+  -v "$PWD:/src:ro" -v "$tools:/tools:ro" -w /tmp --user 0 --entrypoint sh \
+  -e HOME=/tmp -e PYTHONPATH=/src/src -e PYTHONDONTWRITEBYTECODE=1 \
   -e BACKUP_GUARD_TEST_MYSQL_SOURCE="host=source user=root password=$password" \
   -e BACKUP_GUARD_TEST_MYSQL_SCRATCH="host=scratch user=root password=$password" \
   -e BACKUP_GUARD_TEST_S3_ENDPOINT=http://s3:8333 \
@@ -68,12 +78,14 @@ for _ in range(60):
         break
     except OSError:
         time.sleep(1)"
-    run() { python3 -m pytest -p no:cacheprovider -c /src/pyproject.toml --rootdir /src -rs "$@"; }
+    # As the user of the image, because the database servers refuse root.
+    run() { setpriv --reuid 999 --regid 999 --clear-groups python3 -m pytest -p no:cacheprovider -c /src/pyproject.toml --rootdir /src -rs "$@"; }
     result=0
     run -n auto /src/tests/test_mysql.py "$@" || result=$?
     # These need the servers for themselves, so they run alone, one after the other.
     run /src/tests/test_binlog_servers.py "$@" || second=$?
+    run /src/tests/test_server_copies.py "$@" || third=$?
     # 5 means that -k chose none of the tests in that file.
-    for code in "$result" "${second:-0}"; do
+    for code in "$result" "${second:-0}" "${third:-0}"; do
       case $code in 0 | 5) ;; *) exit "$code" ;; esac
     done' sh "$@"

@@ -35,7 +35,7 @@ from .manifest import (
 )
 from .metrics import write_textfile
 from .mysql_recovery_test import run_recovery_test as run_binlog_recovery_test
-from .physical import run_physical_backup
+from .physical import ArchiveError, run_physical_backup
 from .physical_test import remove_leftovers as remove_old_copies
 from .physical_test import run_physical_test
 from .recovery_test import run_recovery_test
@@ -91,7 +91,7 @@ class _CleanLock(StorageLock):
         try:
             empty_trash(storage)
             remove_old_uploads(storage)
-            remove_old_copies(storage)
+            remove_old_copies(storage, storage)
             for path in storage.glob(f"{_FETCH_PREFIX}*"):
                 shutil.rmtree(path, ignore_errors=True)
         except OSError as exc:
@@ -130,9 +130,10 @@ def do_backup(cfg: Config, kind: str = "logical") -> Event:
     details += run.data["errors"] or result["problems"]
     ok = run.ok and result["ok"]
     count = len(run.data["databases"])
-    what = (
-        f"{count} database(s)" if kind == "logical" else f"the whole cluster, {count} database(s)"
-    )
+    whole = "cluster" if cfg.source.engine == "postgresql" else "server"
+    what = f"{count} database(s)"
+    if kind == "physical":
+        what = f"the whole {whole}, {what}"
     title = f"{name} of {what}, {human_size(run.size_bytes)}" if ok else f"{name} failed"
     return Event("backup", ok, title, details, run_id=run.run_id)
 
@@ -177,10 +178,26 @@ def do_restore_test(cfg: Config, run_id: str | None = None, kind: str = "logical
     return Event("restore_test", result["ok"], title, _test_details(result), run_id=run.run_id)
 
 
-def do_recovery_test(cfg: Config, run_id: str | None = None) -> Event:
+def _moment_kind(cfg: Config, runs: list[Run]) -> str:
+    """Where the next recovery test starts from. Both kinds take turns, unless one has failed."""
+    kinds = cfg.moment_kinds or [cfg.log_kind]
+    name = MOMENT_TEST if cfg.wal else binlog.MOMENT_TEST
+    last = load_state(cfg.backup.storage, cfg.source.key, name) or {}
+    before = last.get("kind", "logical")
+    if len(kinds) == 1 or (before in kinds and last and not last.get("ok")):
+        return before if before in kinds else kinds[0]
+    other = next(k for k in kinds if k != before)
+    run = find_run(runs, None, other)
+    return other if run and binlog.run_mark(run) else before
+
+
+def do_recovery_test(cfg: Config, run_id: str | None = None, kind: str | None = None) -> Event:
     """Recover a copy to an exact moment, with the WAL or binary log that was received."""
-    kind = "physical" if cfg.wal else "logical"
-    run = find_run(_own_runs(cfg), run_id, kind)
+    runs = _own_runs(cfg)
+    if run_id and not kind:
+        kind = next((r.type for r in runs if r.run_id == run_id), None)
+    kind = kind or _moment_kind(cfg, runs)
+    run = find_run(runs, run_id, kind)
     if run is None:
         what = f"no backup {run_id}" if run_id else f"no good {kind} backup to start from"
         return Event("restore_test", False, "recovery test skipped", [what])
@@ -192,7 +209,7 @@ def do_recovery_test(cfg: Config, run_id: str | None = None) -> Event:
     try:
         result = test(cfg, run)
         save_state(cfg.backup.storage, cfg.source.key, state, result)
-    except (RestoreTestError, ToolError, WalError, BinlogError) as exc:
+    except (RestoreTestError, ToolError, ArchiveError, WalError, BinlogError) as exc:
         title = "recovery test could not run"
         return Event("restore_test", False, title, [mask(str(exc))], run_id=run.run_id)
     except Exception as exc:
@@ -415,9 +432,10 @@ def do_cycle(cfg: Config) -> Event:
     fresh: set[str] = set()
     for kind in cfg.kinds:
         health = check_health(cfg)
-        if kind == "physical" and not physical_due(cfg, health.kinds[kind], wal=health.wal):
+        wal = health.wal if cfg.log_kind == "physical" else None
+        if kind == "physical" and not physical_due(cfg, health.kinds[kind], wal=wal):
             continue
-        if health.wal and kind == health.wal.kind and not _receiving(cfg):
+        if health.wal and (cfg.binlog or kind == "physical") and not _receiving(cfg):
             details.append(
                 f"! no {health.wal.title} is being received, so this backup will be of no use "
                 "for recovery to any moment"
@@ -441,7 +459,7 @@ def do_cycle(cfg: Config) -> Event:
     for kind in sorted(fresh):
         if restore_test_due(cfg, check_health(cfg).kinds[kind]):
             note(do_restore_test(cfg, kind=kind), always=True)
-    if cfg.log and ("physical" if cfg.wal else "logical") in fresh and not recovery_tested:
+    if cfg.log and fresh & {"physical", "logical" if cfg.binlog else ""} and not recovery_tested:
         if recovery_test_due(cfg, check_health(cfg)):
             note(do_recovery_test(cfg), always=True)
 

@@ -253,13 +253,20 @@ class PhysicalTestConfig(_Strict):
     every: Duration = "1w"
     work_dir: Path | None = Field(
         default=None,
-        description="The cluster is unpacked and started here. Default: inside the storage folder.",
+        description="The copy is unpacked and started here. MySQL and MariaDB are also copied to "
+        "here first. Default: inside the storage folder.",
     )
     bin_dir: Path | None = Field(
-        default=None, description="Folder with postgres, pg_ctl and pg_verifybackup."
+        default=None,
+        description="Folder with the server's programs: postgres, pg_ctl, pg_verifybackup and so "
+        "on, or mysqld, or mariadbd and mariadb-backup.",
     )
-    start_timeout: Duration = Field(default="30m", description="Time allowed for WAL replay.")
-    timeout: Duration = Field(default="1d", description="Limit for each checking tool.")
+    start_timeout: Duration = Field(
+        default="30m", description="Time allowed for the copy to open, with its WAL replay."
+    )
+    timeout: Duration = Field(
+        default="1d", description="Limit for each checking tool, or for checking all tables."
+    )
     checks: list[SqlCheck] = Field(default_factory=list)
 
 
@@ -304,9 +311,13 @@ class BinlogConfig(_Strict):
 class PhysicalConfig(_Strict):
     every: Duration = "1w"
     compress: int = Field(default=6, ge=0, le=9, description="gzip level, 0 for none.")
-    checkpoint: Literal["fast", "spread"] = "spread"
+    checkpoint: Literal["fast", "spread"] = Field(
+        default="spread", description="PostgreSQL only: how fast the server begins the backup."
+    )
     max_rate: str | None = Field(
-        default=None, pattern=r"^\d+[kM]?$", description="Transfer limit per second, e.g. 50M."
+        default=None,
+        pattern=r"^\d+[kM]?$",
+        description="Transfer limit per second, e.g. 50M. Not for MariaDB.",
     )
     timeout: Duration = "2d"
     retention: RetentionConfig = Field(
@@ -314,7 +325,13 @@ class PhysicalConfig(_Strict):
     )
     restore_test: PhysicalTestConfig = Field(default_factory=PhysicalTestConfig)
     wal: WalConfig | None = Field(
-        default=None, description="Also receive all WAL, to recover to any moment."
+        default=None,
+        description="PostgreSQL only: also receive all WAL, to recover to any moment.",
+    )
+    empty_tables: list[str] = Field(
+        default_factory=list,
+        description="MySQL only: tables that are not InnoDB, as database.table, may come back "
+        "without their rows. * stands for anything. Any other such table fails the backup.",
     )
 
 
@@ -464,11 +481,13 @@ class ScheduleConfig(_Strict):
 class Config(_Strict):
     source: SourceConfig = Field(default_factory=SourceConfig)
     backup: BackupConfig
-    logical: bool = Field(default=True, description="Take pg_dump backups.")
+    logical: bool = Field(default=True, description="Take a dump of each database.")
     retention: RetentionConfig = Field(default_factory=RetentionConfig)
     restore_test: RestoreTestConfig | None = None
     physical: PhysicalConfig | None = Field(
-        default=None, description="Also take pg_basebackup copies of the whole cluster."
+        default=None,
+        description="Also copy the files of the whole server, which restores much faster. Not for "
+        "Oracle.",
     )
     binlog: BinlogConfig | None = Field(
         default=None,
@@ -495,9 +514,11 @@ class Config(_Strict):
                 raise ValueError(
                     "backup.mysqldump_args and backup.block_ddl are for MySQL and MariaDB"
                 )
+            if self.physical and self.physical.empty_tables:
+                raise ValueError("physical.empty_tables is for MySQL")
             return self
         if self.physical:
-            raise ValueError("physical backups work for PostgreSQL only")
+            self._check_server_copies(self.physical)
         if backup.pg_dump_args:
             raise ValueError("backup.pg_dump_args is for PostgreSQL")
         if not isinstance(backup.compress, int):
@@ -505,6 +526,26 @@ class Config(_Strict):
         if self.source.engine == "oracle" and (backup.mysqldump_args or backup.block_ddl):
             raise ValueError("backup.mysqldump_args and backup.block_ddl are for MySQL and MariaDB")
         return self
+
+    def _check_server_copies(self, physical: PhysicalConfig) -> None:
+        engine, source = self.source.engine, self.source
+        if engine == "oracle":
+            raise ValueError("physical backups are not for Oracle")
+        if physical.wal:
+            raise ValueError("physical.wal is for PostgreSQL; for this engine, see binlog")
+        if "checkpoint" in physical.model_fields_set:
+            raise ValueError("physical.checkpoint is for PostgreSQL")
+        if engine == "mariadb":
+            if physical.max_rate or physical.empty_tables:
+                raise ValueError("physical.max_rate and physical.empty_tables are not for MariaDB")
+            return
+        if source.host.startswith("/"):
+            raise ValueError("physical backups of MySQL need its host and port, not a socket")
+        if source.sslmode == "verify-full":
+            raise ValueError(
+                "MySQL cannot check the host name while it copies itself, so physical backups do "
+                "not work with sslmode verify-full; verify-ca is the strictest one"
+            )
 
     @property
     def wal(self) -> WalConfig | None:
@@ -516,10 +557,21 @@ class Config(_Strict):
         return self.wal or self.binlog
 
     @property
+    def log_kind(self) -> str:
+        """The kind of backup that has to be made again when there is a hole in the log."""
+        return "physical" if self.wal or not self.logical else "logical"
+
+    @property
+    def moment_kinds(self) -> list[str]:
+        """The kinds of backup from which a recovery to an exact moment can be tested."""
+        logical = self.binlog and self.logical and self.restore_test and self.restore_test.enabled
+        physical = self.log and self.physical and self.physical.restore_test.enabled
+        return ["logical"] * bool(logical) + ["physical"] * bool(physical)
+
+    @property
     def recovery_test_every(self) -> str | None:
         """How often to test a recovery to an exact moment. None: never."""
-        options = self.physical.restore_test if self.wal else self.restore_test
-        return self.log.restore_test_every if self.log and options and options.enabled else None
+        return self.log.restore_test_every if self.log and self.moment_kinds else None
 
     @property
     def kinds(self) -> list[str]:

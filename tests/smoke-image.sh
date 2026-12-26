@@ -20,4 +20,14 @@ case $tag in
   *) want= program=pg_dump ;;
 esac
 run --entrypoint "$program" "$image" --version | grep -F -- "$want"
+# Physical backups need the server as well: it has to start in the image, with all its libraries.
+case $tag in
+  *mysql-*)
+    run --entrypoint sh "$image" -c 'cd /tmp && mkdir data && mysqld --no-defaults \
+      --initialize-insecure --datadir=/tmp/data &&
+      ! ldd /usr/lib64/mysql/plugin/mysql_clone.so /usr/lib64/mysql/plugin/group_replication.so \
+        | grep "not found"' ;;
+  *mariadb-*)
+    run --entrypoint sh "$image" -c 'mariadbd --version && mariadb-backup --version' ;;
+esac
 echo "$image ($platform): works"

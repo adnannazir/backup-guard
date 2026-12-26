@@ -360,12 +360,13 @@ def _wal_health(cfg: Config, physical: KindHealth, cluster: str | None) -> WalHe
     return health
 
 
-def _binlog_health(cfg: Config, logical: KindHealth) -> WalHealth:
+def _binlog_health(cfg: Config, kinds: dict[str, KindHealth]) -> WalHealth:
+    """The log goes on from backups of both kinds, so the newest one counts, whatever it is."""
     storage, key = cfg.backup.storage, cfg.source.key
     state = binlog.receiver_state(storage, key) or {}
     health = WalHealth(
         title="binary log",
-        kind="logical",
+        kind=next(iter(kinds)),
         until=from_iso(state.get("covered_until")),
         seen_at=from_iso(state.get("covered_seen_at")),
         behind_bytes=state.get("behind_bytes"),
@@ -379,9 +380,11 @@ def _binlog_health(cfg: Config, logical: KindHealth) -> WalHealth:
     folder = binlog.archive_folder(storage, state["server"])
     health.size_bytes = binlog.bytes_on_disk(folder)
     every = binlog.all_series(folder)
-    good = [r for r in logical.runs if is_good(r)]
+    runs = sorted((r for k in kinds.values() for r in k.runs), key=lambda r: r.started_at)
+    good = [r for r in runs if is_good(r)]
     if not every or not good:
         return health
+    health.kind = good[-1].type
     newest = every[-1]
     for run in reversed(good):
         mark = binlog.run_mark(run)
@@ -425,7 +428,7 @@ def _binlog_hole(
     return None
 
 
-def _wal_problems(cfg: Config, health: WalHealth, physical: KindHealth, now: datetime) -> list[str]:
+def _wal_problems(cfg: Config, health: WalHealth, start: KindHealth, now: datetime) -> list[str]:
     problems = []
     title = health.title
     command = "receive-wal" if cfg.wal else "receive-binlog"
@@ -439,9 +442,9 @@ def _wal_problems(cfg: Config, health: WalHealth, physical: KindHealth, now: dat
         age = human_duration((now - health.seen_at).total_seconds())
         problems.append(f"{title} was last complete {age} ago (limit {limit_text}){why}")
     name = "physical " if health.kind == "physical" else ""
-    if health.missing and physical.last_good:
+    if health.missing and start.last_good:
         problems.append(
-            f"{title} after {name}backup {physical.last_good.run_id} has a hole at "
+            f"{title} after {name}backup {start.last_good.run_id} has a hole at "
             f"{health.missing}; recovery ends there until there is a new {name}backup"
         )
     if health.offsite_error and (
@@ -504,9 +507,8 @@ def check_health(cfg: Config, now: datetime | None = None) -> Health:
         health.wal = _wal_health(cfg, physical, cluster)
         health.problems += _wal_problems(cfg, health.wal, physical, now)
     elif cfg.binlog:
-        logical = health.kinds["logical"]
-        health.wal = _binlog_health(cfg, logical)
-        health.problems += _wal_problems(cfg, health.wal, logical, now)
+        health.wal = _binlog_health(cfg, health.kinds)
+        health.problems += _wal_problems(cfg, health.wal, health.kinds[health.wal.kind], now)
 
     health.problems += _vanished_databases(cfg, runs)
     for run in runs:

@@ -80,6 +80,10 @@ def _server_clock(source: Endpoint) -> str | None:
 
 
 def run_physical_backup(cfg: Config) -> Run:
+    if cfg.source.engine != "postgresql":
+        from .mysql_physical import run_server_backup
+
+        return run_server_backup(cfg)
     opts = cfg.physical
     prepare_storage(cfg)
     check_free_space(cfg.backup.storage, cfg.backup.min_free_space_gb)
@@ -350,6 +354,10 @@ def point_tablespaces(data_dir: Path, tablespaces: dict[str, Path]) -> None:
 
 def physical_problem(run: Run) -> str | None:
     """For verify: None when every file of the cluster matches."""
+    if run.data.get("engine") in ("mysql", "mariadb"):
+        from .mysql_physical import copy_problem
+
+        return copy_problem(run)
     if not {"base", "wal", "backup_manifest"} <= {e.get("kind") for e in run.files}:
         return "the run lacks base, WAL or backup_manifest"
     try:

@@ -102,6 +102,26 @@ the restored one with `mysqldump` or `SELECT`.
   are in `<storage>/binlog/<server>/<beginning of the log>/`. The newest one is still being written and
   not compressed: append it with `cat binlog.000012.*.part >> binlog.000012`.
 
+### From a copy of the whole server
+
+With [physical backups](mysql.md#copies-of-the-whole-server), you need no server to load anything into,
+and a large one is back much sooner:
+
+```bash
+backup-guard restore-cluster -D /var/lib/mysql-restored --to-time '2026-12-25 14:05:00+01:00'
+```
+
+backup-guard unpacks the newest copy from before that moment, starts it where nobody else can reach it,
+replays the log, and stops it again. What is left is a data directory at that moment, ready to be
+started. `--to-position` and `--to-latest` work as above.
+
+- It is always the whole server. For a few rows, start the restored folder on another port and copy
+  them over.
+- Accounts are as they were when the copy was made. Later changes to them are not replayed; the output
+  counts them.
+- MySQL's files belong to the version that backup-guard has used, as after an upgrade. So start them with
+  the same version or a newer one.
+
 ### When the backup server is gone too
 
 ```bash
@@ -110,7 +130,8 @@ backup-guard restore-server --from /srv/recovery/2026-12-20T020000Z --to 'host=.
   --password-env MYPW --to-latest
 ```
 
-See [Restoring](restore.md#the-backup-server-is-gone-too) for the config that the first command needs.
+For a copy of the whole server, add `--type physical` to the first command and use `restore-cluster` for
+the second. See [Restoring](restore.md#the-backup-server-is-gone-too) for the config that the first command needs.
 
 ### After a restore
 
@@ -174,9 +195,13 @@ functions.
   that position, and compares every table: the same number of rows with the same contents. The time that
   this takes is what a real recovery takes. `backup-guard restore-test --binlog` does it now.
 
+With physical backups as well, the test takes turns: once from a dump on the scratch server, and the next
+time from a copy that backup-guard starts itself. `restore-test --binlog --type physical` chooses. A kind
+that has failed is tested again until it passes.
+
 The databases keep their names in this test too, so **the scratch server must have no databases of its
 own**. backup-guard notes there what the test creates and drops exactly that. If you cannot give it such
-a server, set `restore_test_every: null`.
+a server, take physical backups, whose test needs none, or set `restore_test_every: null`.
 
 ## What it asks of the server
 
@@ -193,7 +218,8 @@ a server, set `restore_test_every: null`.
 The log is packed with fast gzip, and kept from the start of the oldest backup that you keep. So
 `retention` decides how far back you can go and how much space that takes.
 
-A recovery loads the whole dump first, which is the slow part for large databases. Replaying is done one
+A recovery from dumps loads them first, which is the slow part for large databases;
+[a copy of the whole server](#from-a-copy-of-the-whole-server) is much faster. Replaying is done one
 transaction after the other, like in a simple replica. On our test machine, 33,000 small transactions took
 6 seconds. Changes of many rows in a table without a primary key take much longer, because the server
 looks for each row in the whole table; `doctor` counts such tables.

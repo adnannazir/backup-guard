@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.0
+
+**Copies of the whole server** for MySQL and MariaDB, for a fast way back. Configs work as before; a
+`physical` section turns them on. See
+[Copies of the whole server](docs/mysql.md#copies-of-the-whole-server).
+
+### Added
+
+- Physical backups of MySQL through its clone plugin, over the network, and of MariaDB with
+  `mariadb-backup`. Each copy is started once before the run counts as good. Verification, retention,
+  off-site copies, alerts, the report and the metrics treat them like those of PostgreSQL.
+- A restore test for them that needs no scratch server: the copy is started in isolation, and the server
+  checks every table. `run` does it once a week.
+- `restore-cluster` unpacks such a copy, ready to be started. With `binlog`, `--to-time`,
+  `--to-position` and `--to-latest` take it to any later moment.
+- The recovery test takes turns between dumps and copies, and `restore-test --binlog --type physical`
+  chooses. With `logical: false`, it needs no scratch server any more.
+- The Docker images for MySQL and MariaDB hold the server programs, which copies need.
+
+### Changed
+
+- The binary log is kept from the start of the oldest backup of either kind.
+- `doctor` leaves out the checks for dumps when `logical` is `false`.
+- Errors of long-running programs show the end of what they printed, where the reason is.
+
 ## 0.6.1
 
 **Installing takes one command.** The program itself works as in 0.6.0.

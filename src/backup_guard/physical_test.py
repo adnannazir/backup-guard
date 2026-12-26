@@ -14,6 +14,7 @@ The server programs of the same major version must be installed where backup-gua
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import shlex
@@ -30,6 +31,7 @@ from psycopg.conninfo import make_conninfo
 from .config import Config, PhysicalTestConfig
 from .durations import human_size, parse_duration
 from .manifest import Run, iso, utcnow
+from .mysql_server import stop_leftover
 from .pgtools import Endpoint, lift_limits, list_tables, tool_major_version
 from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
 from .recovery import own_tablespaces
@@ -111,10 +113,17 @@ def check_can_run() -> None:
         )
 
 
-def remove_leftovers(work_dir: Path) -> None:
+def copy_prefix(storage: Path) -> str:
+    """Copies of several backup-guards may share a work_dir, and each removes only its own."""
+    return f"{COPY_PREFIX}{hashlib.sha256(str(storage.resolve()).encode()).hexdigest()[:8]}-"
+
+
+def remove_leftovers(work_dir: Path, storage: Path) -> None:
     """Delete copies left by a test that was killed. The caller holds the storage lock."""
-    for path in work_dir.glob(f"{COPY_PREFIX}*"):
+    prefix = COPY_PREFIX if work_dir == storage else copy_prefix(storage)
+    for path in work_dir.glob(f"{prefix}*"):
         if path.is_dir() and not path.is_symlink():
+            stop_leftover(path)
             shutil.rmtree(path, ignore_errors=True)
 
 
@@ -331,6 +340,10 @@ def _unpacked_size(run: Run) -> int:
 def run_physical_test(cfg: Config, run: Run) -> dict[str, Any]:
     if cfg.physical is None:
         raise RestoreTestError("physical is not configured")
+    if run.data.get("engine") in ("mysql", "mariadb"):
+        from .mysql_physical_test import run_copy_test
+
+        return run_copy_test(cfg, run)
     rt = cfg.physical.restore_test
     check_can_run()
     major = run.data.get("server_major")
@@ -340,7 +353,7 @@ def run_physical_test(cfg: Config, run: Run) -> dict[str, Any]:
 
     work = rt.work_dir or cfg.backup.storage
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
-    remove_leftovers(work)
+    remove_leftovers(work, cfg.backup.storage)
     # WAL and what recovery writes come on top of the unpacked files.
     need = int(_unpacked_size(run) * 1.1) + 64 * 1024**2
     free = shutil.disk_usage(work).free
@@ -351,7 +364,7 @@ def run_physical_test(cfg: Config, run: Run) -> dict[str, Any]:
 
     started = utcnow()
     log.info("restore test of physical backup %s in %s", run.run_id, work)
-    root = Path(tempfile.mkdtemp(prefix=COPY_PREFIX, dir=work))
+    root = Path(tempfile.mkdtemp(prefix=copy_prefix(cfg.backup.storage), dir=work))
     databases: list[dict[str, Any]] = []
     try:
         cluster = _test_copy(cfg, run, root, bin_dir, databases)

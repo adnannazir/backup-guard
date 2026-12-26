@@ -8,6 +8,8 @@
 
 This uses the same plan and the same replay as `backup-guard restore-server --to-position`.
 
+From a physical backup, step 3 needs no scratch server: the copy itself is started.
+
 The databases keep their names here, so the scratch server must have none of its own. A database
 called backup_guard_recovery notes what this test has created. If the test is killed, the next one
 drops exactly that.
@@ -27,8 +29,9 @@ from .engine import engine_for
 from .manifest import Run, from_iso, iso, utcnow
 from .mysql import MySQL, explain, mysql_errors
 from .mysql_moment import compare, record_moment, user_databases
-from .mysql_recovery import MARKER, Plan, check_target, make_plan, recover
+from .mysql_recovery import MARKER, Plan, check_target, make_plan, recover, replay
 from .mysqltools import Endpoint, query, quote
+from .physical import ArchiveError
 from .restore_test import RestoreTestError, _check, log_checks, scratch_server
 from .tools import ToolError
 
@@ -132,6 +135,26 @@ def _recover(
     return [whole, *databases]
 
 
+def _recover_copy(cfg: Config, plan: Plan, moment: dict[str, Any]) -> list[dict[str, Any]]:
+    """The same with a physical backup, on a server of our own."""
+    from .mysql_physical_test import started_copy
+
+    checks = [_check("binary log", True, plan.lines[0])]
+    databases: list[dict[str, Any]] = []
+    t0 = time.monotonic()
+    try:
+        with started_copy(cfg, plan.run) as server:
+            replay(plan, server.endpoint)
+            detail = f"stopped at {plan.goal} after {human_duration(time.monotonic() - t0)}"
+            checks.append(_check("recovery", True, detail))
+            databases = _compare(server.endpoint, moment, list(moment["databases"]))
+    except (ArchiveError, BinlogError, ToolError, mysql_errors()) as exc:
+        text = explain(exc) if isinstance(exc, mysql_errors()) else str(exc)
+        checks.append(_check("recovery", False, text.strip()[-800:]))
+    whole = {"database": "whole server", "ok": all(c["ok"] for c in checks), "checks": checks}
+    return [whole, *databases]
+
+
 def scratch_for_recovery(cfg: Config, engine: MySQL) -> Endpoint:
     """The scratch server, if it can be used for this. Raises RestoreTestError."""
     if not cfg.restore_test or not cfg.restore_test.enabled:
@@ -151,12 +174,14 @@ def run_recovery_test(cfg: Config, run: Run, arrival: float = ARRIVAL) -> dict[s
     if mark is None:
         raise RestoreTestError(f"backup {run.run_id} does not know its position in the binary log")
     engine = engine_for(cfg.source.engine)
-    server = scratch_for_recovery(cfg, engine)
-    claim = Claim(server)
+    whole = run.type == "physical"
+    server = None if whole else scratch_for_recovery(cfg, engine)
+    claim = Claim(server) if server else None
     started = utcnow()
     log.info("recovery test of %s and the binary log after it", run.run_id)
     try:
-        claim.drop()
+        if claim:
+            claim.drop()
         source = engine.source(cfg.source)
         with source.connect() as conn:
             there = user_databases(conn)
@@ -168,18 +193,24 @@ def run_recovery_test(cfg: Config, run: Run, arrival: float = ARRIVAL) -> dict[s
     try:
         plan = make_plan(run, archive_folder(cfg.backup.storage, mark.server), goal)
         try:
-            check_target(plan, engine, server)
+            if server:
+                check_target(plan, engine, server)
         except BinlogError as exc:
             raise RestoreTestError(str(exc)) from exc
         except mysql_errors() as exc:
             raise RestoreTestError(f"cannot use the scratch server: {explain(exc)}") from exc
-        databases = _recover(cfg, plan, moment, server, claim)
+        databases = (
+            _recover(cfg, plan, moment, server, claim)
+            if server
+            else _recover_copy(cfg, plan, moment)
+        )
     except BinlogError as exc:
         check = _check("binary log", False, str(exc))
         databases = [{"database": "whole server", "ok": False, "checks": [check]}]
     finally:
         try:
-            claim.drop()
+            if claim:
+                claim.drop()
         except mysql_errors() as exc:
             log.warning("cannot clean up the scratch server: %s", explain(exc))
     log_checks(databases)
@@ -188,6 +219,7 @@ def run_recovery_test(cfg: Config, run: Run, arrival: float = ARRIVAL) -> dict[s
     return {
         "run_id": run.run_id,
         "type": "binlog",
+        "kind": run.type,
         "source": run.data.get("source"),
         "started_at": iso(started),
         "finished_at": iso(finished),
@@ -195,7 +227,7 @@ def run_recovery_test(cfg: Config, run: Run, arrival: float = ARRIVAL) -> dict[s
         "recovered_to": str(goal),
         "recovered_to_time": moment["at"],
         "replayed_s": max(0, round(since)),
-        "target": server.describe(),
+        "target": server.describe() if server else f"temporary {engine.title}",
         "ok": all(d["ok"] for d in databases),
         "databases": databases,
     }
