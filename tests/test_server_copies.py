@@ -18,13 +18,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from backup_guard import binlog, mysql_physical, mysql_recovery
 from backup_guard.backup import BackupError, run_backup
 from backup_guard.binlog_replay import Goal
 from backup_guard.binlog_stream import server_position
+from backup_guard.cli import main
 from backup_guard.config import Config, load_config
-from backup_guard.cycle import do_recovery_test, locked
+from backup_guard.crypto import generate_key, keyring
+from backup_guard.cycle import do_recovery_test, do_restore_test, locked
 from backup_guard.doctor import examine
 from backup_guard.manifest import is_good, list_runs, sha256_file
 from backup_guard.mysql_physical import layout, unpack_copy
@@ -41,6 +44,7 @@ from backup_guard.tools import ToolError
 from backup_guard.verify import verify_run
 
 from . import mysql_servers
+from .conftest import files_with
 from .test_binlog_servers import (  # noqa: F401
     LATER,
     ODD,
@@ -287,6 +291,7 @@ def spoil(body: bytes) -> bytes:
     return body[:at] + b"damaged!" * 40 + body[at + 320 :]
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_damage_is_found(cfg, source, shops, tmp_path):
     cfg = with_copies(cfg)
     source.run("create table one.big (id int primary key auto_increment, t varchar(200))")
@@ -476,6 +481,7 @@ class _WrongAuthority:
 
 
 @needs_s3
+@pytest.mark.usefixtures("plain_files")
 def test_everything_from_the_command_line(both, source, shops, tmp_path, remote, keys):
     bucket_config(tmp_path / "unused", remote)  # makes the bucket
     remote["encryption"] = {"recipients": [keys[0]], "identity_file": str(keys[1])}
@@ -535,3 +541,40 @@ def test_everything_from_the_command_line(both, source, shops, tmp_path, remote,
     args = ["restore-cluster", "--to-position", str(end), "--from", there]
     guard(tmp_path / "no-config.yml", *args, "-D", tmp_path / "fetched-copy")
     assert difference(look("fetched-copy"), expected) == []
+
+
+def test_an_encrypted_copy(cfg, source, tmp_path):
+    source.run("create database app")
+    source.run(
+        "create table words (id int primary key, w varchar(80))",
+        "insert into words values (1, 'Zebra-crossing-4711')",
+        database="app",
+    )
+    key = tmp_path / "secret.key"
+    recipients = {"recipients": [generate_key(key)]}
+    data = cfg.model_dump(mode="json", exclude_none=True)
+    data["restore_test"]["enabled"] = False
+    data["physical"] = {"compress": 0, "restore_test": {"enabled": False}}
+    data["backup"]["encryption"] = recipients
+    keyring.clear()
+    blind = Config.model_validate(data)
+    run = run_physical_backup(blind)
+    assert run.ok, run.data["errors"]
+    assert "secret key" in verify_run(run)["not_read"]
+    assert files_with(blind.backup.storage, b"Zebra-crossing-4711") == []
+    assert (run.path / "data.tar.age").exists()
+
+    data["physical"]["restore_test"]["enabled"] = True
+    data["backup"]["encryption"] = {**recipients, "identity_file": str(key)}
+    event = do_restore_test(Config.model_validate(data), kind="physical")
+    assert event.ok, event.text()
+    assert "not_read" not in verify_run(run)
+    assert files_with(blind.backup.storage, b"Zebra-crossing-4711") == []
+
+    keyring.clear()
+    command = ["-c", str(tmp_path / "none.yml"), "restore-cluster", "--from", str(run.path)]
+    command += ["-D", str(tmp_path / "new")]
+    assert "--identity" in CliRunner().invoke(main, command).output
+    done = CliRunner().invoke(main, [*command, "--identity", str(key)])
+    assert done.exit_code == 0, done.output
+    assert files_with(tmp_path / "new", b"Zebra-crossing-4711")

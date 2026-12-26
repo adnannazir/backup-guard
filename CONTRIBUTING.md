@@ -50,6 +50,9 @@ tests/run-oracle.sh gvenzl/oracle-free:23-slim
 For databases of your own, set `BACKUP_GUARD_TEST_ORACLE_SOURCE` and `BACKUP_GUARD_TEST_ORACLE_SCRATCH`
 to `host=... service=... user=system password=...`.
 
+With `BACKUP_GUARD_TEST_ENCRYPTED=1`, all of these run with encrypted backups. Tests that look into the files
+themselves are skipped then.
+
 ## Rules for changes
 
 - **A backup tool must fail loudly.** Anything unexpected becomes an alert and exit code 1. Never

@@ -6,7 +6,7 @@ import logging
 import re
 import shutil
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,7 @@ from psycopg import sql
 
 from . import pgtools
 from .config import Config, SourceConfig
+from .crypto import NoKey, SealedReader, is_sealed, open_file
 from .durations import human_duration, parse_duration
 from .engine import DatabaseExists, Engine, Finding, Loaded, Row
 from .pgtools import (
@@ -31,6 +32,7 @@ from .pgtools import (
     server_info,
     tool_major_version,
 )
+from .sealed import plain_copy
 from .secrets import mask
 from .tools import ToolError, run_tool
 
@@ -146,11 +148,22 @@ def _only_harmless(stderr: str) -> bool:
     )
 
 
+def read_dump(args: list[str], path: Path, endpoint: Endpoint, timeout: float | None = None) -> str:
+    """Run pg_restore on a dump. An encrypted one reaches it through a pipe, not through a file."""
+    if not is_sealed(path):
+        return run_tool(["pg_restore", *args, str(path)], endpoint, timeout=timeout)
+    with SealedReader(path) as reader:
+        try:
+            return run_tool(["pg_restore", *args], endpoint, timeout=timeout, stdin=reader)
+        except ToolError as exc:
+            raise reader.complaint() or exc from None
+
+
 def restore_dump(
-    path: str, into: Endpoint, timeout: float | None, options: tuple[str, ...] = ()
+    path: Path, into: Endpoint, timeout: float | None, options: tuple[str, ...] = ()
 ) -> None:
     try:
-        run_tool(["pg_restore", *options, "-d", into.conninfo, path], into, timeout=timeout)
+        read_dump([*options, "-d", into.conninfo], path, into, timeout)
     except ToolError as exc:
         if not _only_harmless(exc.stderr):
             raise
@@ -242,7 +255,9 @@ class Postgres(Engine):
     def dump_problem(self, path: Path, entry: dict[str, Any]) -> str | None:
         try:
             # needs no server
-            toc = run_tool(["pg_restore", "--list", str(path)], Endpoint(conninfo=""))
+            toc = read_dump(["--list"], path, Endpoint(conninfo=""))
+        except NoKey:
+            raise
         except ToolError as exc:
             return f"pg_restore cannot read it: {exc}"
         if entry.get("tables") and not archive_table_names(toc):
@@ -250,9 +265,8 @@ class Postgres(Engine):
         return None
 
     def globals_problem(self, path: Path) -> str | None:
-        with path.open("rb") as fh:
-            fh.seek(max(0, path.stat().st_size - 400))
-            return None if GLOBALS_END in fh.read() else "is not complete"
+        with open_file(path) as fh:
+            return None if GLOBALS_END in fh.read()[-400:] else "is not complete"
 
     def create_database(self, server: Endpoint, name: str, settings: dict[str, str]) -> str:
         try:
@@ -281,7 +295,8 @@ class Postgres(Engine):
         options = [f"--jobs={jobs}"] if jobs > 1 else []
         if not keep_owners:
             options += ["--no-owner", "--no-acl"]
-        restore_dump(str(path), server.for_db(name), timeout, tuple(options))
+        with plain_copy(path) if jobs > 1 else nullcontext(path) as dump:
+            restore_dump(dump, server.for_db(name), timeout, tuple(options))
         return Loaded()
 
     def tables(self, server: Endpoint, name: str) -> set[str]:

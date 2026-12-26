@@ -16,7 +16,6 @@ there to a later moment, PostgreSQL needs the WAL archive as well: see wal.py.
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import logging
@@ -38,6 +37,7 @@ from .backup import (
     start_run,
 )
 from .config import Config
+from .crypto import open_file, open_gzip
 from .durations import parse_duration
 from .manifest import Run, iso, utcnow
 from .pgtools import (
@@ -122,7 +122,7 @@ def run_physical_backup(cfg: Config) -> Run:
     basis = choose_basis(cfg, facts, problem, utcnow())
     run = start_run(cfg, "physical", facts)
     log.info("physical backup %s from %s", run.run_id, source.describe())
-    data = run.path / "data"
+    data = run.workplace / "data"
     t0 = time.monotonic()
     args = [
         "pg_basebackup",
@@ -145,9 +145,10 @@ def run_physical_backup(cfg: Config) -> Run:
         try:
             _copy(run, source, args, parse_duration(opts.timeout).total_seconds(), basis)
             run.data["consistent_at"] = _server_clock(source)
+            if run.sealer and not run.sealer.readable:
+                _look_now(run, data)
             for path in sorted(data.iterdir()):
-                kept = path.rename(run.path / path.name)
-                record_file(run, kept, _kind(kept.name), None, time.monotonic() - t0)
+                record_file(run, path, _kind(path.name), None, time.monotonic() - t0)
             data.rmdir()
             manifest = read_backup_manifest(run.path / MANIFEST_FILE)
             run.data["cluster_files"] = len(manifest)
@@ -161,6 +162,12 @@ def run_physical_backup(cfg: Config) -> Run:
         abandon_run(run)
         raise
     return run
+
+
+def _look_now(run: Run, data: Path) -> None:
+    """Check every file of the copy before it is encrypted for someone who is not here."""
+    files = [{"name": path.name, "kind": _kind(path.name)} for path in data.iterdir()]
+    check_cluster(Run(path=data, data={**run.data, "files": files}))
 
 
 def _settings(source: Endpoint) -> dict[str, str]:
@@ -254,9 +261,11 @@ def _safe_member(name: str) -> str:
 def _open_plain(path: Path) -> IO[bytes]:
     """pg_basebackup flushes in the middle of its gzip data, which tarfile's own streaming
     gzip reader takes for the end of the file. The gzip module reads it correctly."""
-    with path.open("rb") as fh:
-        compressed = fh.read(2) == b"\x1f\x8b"
-    return gzip.open(path) if compressed else path.open("rb")
+    fh = open_file(path)
+    if fh.peek(2)[:2] != b"\x1f\x8b":
+        return fh
+    fh.close()
+    return open_gzip(path)
 
 
 def walk_archive(

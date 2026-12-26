@@ -7,7 +7,10 @@
             000000010000000000000006.gz            the newest finished one: it goes on after this
             000000010000000000000007.gz.partial    what has been received of the current one
 
-The files are what `pg_receivewal --compress` writes, so `gunzip` is all it takes to use them.
+The files are what `pg_receivewal --compress` writes, so `gunzip` is all it takes to use them. When
+local backups are encrypted, a segment is encrypted on its way out of incoming, and `.age` is added
+to its name. The one or two newest ones, still in incoming, are readable. So are the history files,
+which hold nothing but positions.
 Nothing here needs a list of what should be there: segments are numbered, so a hole shows, and
 gzip's own checksum and the header of the first page tell whether a file is what its name says.
 """
@@ -29,7 +32,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from .crypto import SUFFIX, NoKey, is_sealed, open_file, open_gzip
 from .manifest import Run, from_iso, fsync_path, load_state
+from .sealed import Sealer, changed_since, drop_facts, facts, seal_log_file
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +44,7 @@ DAMAGED = ".damaged"
 RECEIVER_STATE = "wal-receiver"
 MOMENT_TEST = "restore-test.wal"
 
-_SEGMENT = re.compile(r"([0-9A-F]{8})([0-9A-F]{8})([0-9A-F]{8})\.gz(\.partial)?")
+_SEGMENT = re.compile(r"([0-9A-F]{8})([0-9A-F]{8})([0-9A-F]{8})\.gz(\.partial)?(?:\.age)?")
 _HISTORY = re.compile(r"([0-9A-F]{8})\.history(?:\.gz)?")
 _SYSTEM_ID = re.compile(r"\d{1,20}")
 # The first page of a segment: magic, flags, timeline, address, rest of a record, system
@@ -87,7 +92,7 @@ def _header(first: bytes) -> dict[str, int] | None:
 def _unpacked(path: Path) -> Iterator[bytes]:
     """What is in a gzip file, as far as it was written. A cut-off end is no error here."""
     unpacker = zlib.decompressobj(31)
-    with path.open("rb") as fh:
+    with open_file(path) as fh:
         while block := fh.read(_CHUNK):
             try:
                 if data := unpacker.decompress(block):
@@ -112,7 +117,7 @@ def check_segment(path: Path, system_id: str) -> int:
         raise WalError(f"{path.name}: not a WAL file")
     length, first = 0, b""
     try:
-        with gzip.open(path) as fh:
+        with open_gzip(path) as fh:
             while block := fh.read(_CHUNK):
                 first = first or block[: _HEADER.size]
                 length += len(block)
@@ -134,7 +139,7 @@ def check_segment(path: Path, system_id: str) -> int:
 
 def unpack_segment(path: Path, target: Path) -> None:
     try:
-        with gzip.open(path) as packed, target.open("wb") as out:
+        with open_gzip(path) as packed, target.open("wb") as out:
             while block := packed.read(_CHUNK):
                 out.write(block)
     except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
@@ -193,9 +198,12 @@ class Archive:
         """Bytes in a segment. It is fixed when a cluster is created; 16 MB unless changed."""
         if self._size is None:
             for path in (*sorted(self.files.values()), *self.partials.values()):
+                if known := is_sealed(path) and facts(path).get("length"):
+                    self._size = int(known)
+                    return self._size
                 try:
                     header = _header(next(_unpacked(path), b""))
-                except OSError:
+                except (OSError, EOFError, NoKey):
                     continue
                 if header:
                     self._size = header["size"]
@@ -310,7 +318,18 @@ def covered_until(cfg: Config) -> datetime | None:
 # ----------------------------------------------------------------------------- new arrivals
 
 
-def seal(folder: Path) -> tuple[list[Path], list[str]]:
+def _keep(path: Path, sealer: Sealer | None, length: int | None = None) -> Path:
+    """Move a file from incoming to the archive, encrypted when that is configured."""
+    folder = path.parent.parent
+    if sealer is None:
+        return path.rename(folder / path.name)
+    target = folder / f"{path.name}{SUFFIX}"
+    seal_log_file(sealer, path, target, **({"length": length} if length else {}))
+    path.unlink()
+    return target
+
+
+def seal(folder: Path, sealer: Sealer | None = None) -> tuple[list[Path], list[str]]:
     """Check finished segments and move them into the archive.
 
     The newest one stays, because pg_receivewal looks at it to know where to go on.
@@ -325,18 +344,17 @@ def seal(folder: Path) -> tuple[list[Path], list[str]]:
     for name in finished[:-1]:
         path = incoming / name
         try:
-            check_segment(path, folder.name)
+            size = check_segment(path, folder.name)
         except WalError as exc:
             log.error("WAL: %s", exc)
             problems.append(str(exc))
             path.rename(folder / f"{name}{DAMAGED}")
             continue
-        path.rename(folder / name)
-        done.append(folder / name)
+        done.append(_keep(path, sealer, size))
     for name in names:
         if name.endswith(".gz.partial") and name != newest and _SEGMENT.fullmatch(name):
             # The rest of a timeline that was left. Nothing will be added to it.
-            (incoming / name).rename(folder / name)
+            _keep(incoming / name, sealer)
         elif _HISTORY.fullmatch(name) and not (folder / name).exists():
             temporary = folder / f".tmp-{name}"
             temporary.write_bytes((incoming / name).read_bytes())
@@ -347,26 +365,58 @@ def seal(folder: Path) -> tuple[list[Path], list[str]]:
     return done, problems
 
 
-def set_aside(folder: Path) -> None:
+def set_aside(folder: Path, sealer: Sealer | None = None) -> None:
     """Empty the working folder into the archive, before receiving starts at a new place."""
-    seal(folder)
+    seal(folder, sealer)
     incoming = folder / INCOMING
     for path in sorted(incoming.iterdir()) if incoming.is_dir() else []:
         if _SEGMENT.fullmatch(path.name):
-            path.rename(folder / path.name)
+            _keep(path, sealer)
         elif _HISTORY.fullmatch(path.name):
             path.unlink()  # there is a copy in the archive
     fsync_path(folder)
 
 
+def _plain_segments(folder: Path) -> list[tuple[Path, re.Match]]:
+    found = [(path, _SEGMENT.fullmatch(path.name)) for path in sorted(folder.glob("*.gz*"))]
+    return [(path, match) for path, match in found if match and not is_sealed(path)]
+
+
+def unsealed(folder: Path) -> int:
+    return len(_plain_segments(folder))
+
+
+def seal_archive(folder: Path, sealer: Sealer) -> int:
+    """Encrypt what was received before encryption was turned on. Returns the number of files."""
+    count = 0
+    for path, match in _plain_segments(folder):
+        length = {} if match[4] else {"length": check_segment(path, folder.name)}
+        target = seal_log_file(sealer, path, path.with_name(f"{path.name}{SUFFIX}"), **length)
+        if sealer.readable and length:
+            check_segment(target, folder.name)
+        path.unlink()
+        count += 1
+    return count
+
+
+def _check(path: Path, system_id: str) -> None:
+    """Without the secret key, only the checksum of an encrypted segment can be compared."""
+    try:
+        check_segment(path, system_id)
+    except NoKey:
+        if changed_since(path):
+            raise WalError(f"{path.name}: checksum does not match") from None
+
+
 def check_archive(folder: Path) -> list[str]:
     """Read every segment again. A damaged one is renamed, so that it counts as missing."""
     problems = []
-    for path in sorted(folder.glob("*.gz")):
-        if not _SEGMENT.fullmatch(path.name):
+    for path in sorted(folder.glob("*.gz*")):
+        match = _SEGMENT.fullmatch(path.name)
+        if not match or match[4]:
             continue
         try:
-            check_segment(path, folder.name)
+            _check(path, folder.name)
         except WalError as exc:
             log.error("WAL: %s", exc)
             problems.append(str(exc))
@@ -493,6 +543,8 @@ def prune_archive(
             count += 1
         except OSError as exc:
             errors.append(f"cannot delete {path.name}: {exc.strerror}")
+    if not dry_run:
+        drop_facts(folder, [path.name for path in old if not path.exists()])
     if count:
         log.info("%s %d WAL file(s)", "would delete" if dry_run else "deleted", count)
     return count, reason, errors

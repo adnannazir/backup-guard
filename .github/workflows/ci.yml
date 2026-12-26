@@ -65,6 +65,9 @@ jobs:
       fail-fast: false
       matrix:
         postgres: ["14", "15", "16", "17", "18", "19"]
+        encrypted: [""]
+        include:
+          - {postgres: "17", encrypted: "1"}    # everything again, with encrypted backups
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -87,6 +90,7 @@ jobs:
       - run: pip install -e '.[dev]'
       - name: All tests
         env:
+          BACKUP_GUARD_TEST_ENCRYPTED: ${{ matrix.encrypted }}
           BACKUP_GUARD_TEST_PGBIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
           BACKUP_GUARD_TEST_S3_ENDPOINT: http://127.0.0.1:8333
           BACKUP_GUARD_TEST_S3_KEY: demo-access-key
@@ -109,9 +113,13 @@ jobs:
           - {server: "mariadb:11.8"}
           - {server: "mariadb:12.3"}
           - {server: "mariadb:10.11", client: "mariadb:12.3"}
+          - {server: "mysql:8.4", encrypted: "1"}          # with encrypted backups
+          - {server: "mariadb:11.8", encrypted: "1"}
     steps:
       - uses: actions/checkout@v4
       - run: tests/run-mysql.sh ${{ matrix.server }} ${{ matrix.client || matrix.server }}
+        env:
+          BACKUP_GUARD_TEST_ENCRYPTED: ${{ matrix.encrypted }}
 
   oracle:
     runs-on: ubuntu-latest

@@ -147,6 +147,8 @@ Each dump says in its first lines at which position it was made:
 gunzip -c shop.sql.gz | grep -m1 'LOG_POS'     # ... SOURCE_LOG_FILE='binlog.000012', SOURCE_LOG_POS=4711
 ```
 
+(If the names end with `.age`, [decrypt](encryption.md#without-backup-guard) the files first.)
+
 Load it into a database with the same name, put the files of the log together as above, and replay the
 one database from there on, all files in one command:
 

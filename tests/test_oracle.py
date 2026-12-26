@@ -29,6 +29,8 @@ import pytest
 from backup_guard import oracle, oracletools, secrets
 from backup_guard.backup import run_backup
 from backup_guard.config import Config
+from backup_guard.crypto import generate_key, keyring
+from backup_guard.cycle import do_restore_test
 from backup_guard.engine import engine_for
 from backup_guard.manifest import Run, sha256_file
 from backup_guard.oracletools import OracleFailed, file_size
@@ -37,6 +39,7 @@ from backup_guard.tools import ToolError
 from backup_guard.verify import verify_run
 
 from . import oracle_servers
+from .conftest import files_with
 from .test_integration import checks_of, dump_of, invoke, write_config
 from .test_remote import config as bucket_config
 from .test_remote import keys, needs_s3, remote  # noqa: F401
@@ -368,6 +371,7 @@ def test_every_value_survives(tmp_path, source, scratch, shop, backup, names):
     assert source.query(status, copy=copy) == [("LOCKED", "NONE")]
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_disaster_recovery(tmp_path, source, scratch, names):
     """Accounts first, then the schema under its own name. Its jobs come back too."""
     db, role, reader = names("PAYROLL"), names("STAFF"), names("READER")
@@ -430,6 +434,7 @@ def statements_about(accounts: str, *names: str) -> list[str]:
     return [s for s in re.split(r";\n", text) if any(f'"{n}"' in s for n in names)]
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_without_compression(tmp_path, source, scratch, small):
     cfg = make_config(tmp_path, source, scratch, small, backup={"compress": 0})
     run = good_backup(cfg)
@@ -484,6 +489,7 @@ def test_writing_goes_on_during_the_backup(tmp_path, source, scratch, small):
 # ----------------------------------------------------------------------------- secrets
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_no_password_in_any_file(tmp_path, source, scratch, small, seen):
     user_password = oracle_servers.USER_PASSWORD
     source.run(f'alter user "{small}" identified by "{user_password}"')
@@ -546,6 +552,7 @@ def test_restore_test_catches_what_is_missing(tmp_path, source, scratch, shop, b
     assert not found["impossible"]["ok"] and "ORA-00942" in found["broken"]["detail"]
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_damaged_files_are_detected(tmp_path, source, scratch, shop, backup, seen):
     entry = dump_of(backup, shop)
     path = backup.path / entry["name"]
@@ -569,6 +576,7 @@ def test_damaged_files_are_detected(tmp_path, source, scratch, shop, backup, see
     assert nothing_left(seen)
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_missing_schema_fails_the_run_but_not_the_others(tmp_path, source, scratch, small):
     cfg = make_config(tmp_path, source, scratch, small.lower(), more=[small])
     errors = failed_backup(cfg)
@@ -886,3 +894,26 @@ def test_encrypted_connections(source, tls, mode, with_ca, host, works):
     else:
         with pytest.raises(OracleFailed, match="(?i)certificate|name"), server.connect():
             pass
+
+
+def test_encrypted_exports(tmp_path, source, scratch, small):
+    source.run("insert into b (id) values (4711)", schema=small)
+    source.run("update a set pad = 'Zebra-crossing-4711'", schema=small)
+    key = tmp_path / "secret.key"
+    recipients = {"recipients": [generate_key(key)]}
+    more = {"compress": 0, "include_globals": True, "encryption": recipients}
+    keyring.clear()
+    blind = make_config(
+        tmp_path, source, scratch, small, backup=more, restore_test={"enabled": False}
+    )
+    run = run_backup(blind)
+    assert run.ok and "secret key" in verify_run(run)["not_read"], run.data["errors"]
+    assert files_with(tmp_path / "backups", b"Zebra-crossing-4711") == []
+    assert files_with(tmp_path / "backups", b"-- Accounts") == []
+
+    more["encryption"] = {**recipients, "identity_file": str(key)}
+    cfg = make_config(tmp_path, source, scratch, small, backup=more)
+    event = do_restore_test(cfg)
+    assert event.ok, event.text()
+    result = verify_run(run)
+    assert result["ok"] and "not_read" not in result

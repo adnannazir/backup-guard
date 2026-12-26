@@ -14,6 +14,9 @@ The pieces of one file put together give the server's own file, byte for byte:
 so mysqlbinlog and mariadb-binlog can read them, and nothing here is needed for it. Each piece
 says in its name where it belongs, so a hole shows, and every event in it has a checksum.
 
+When local backups are encrypted, `.age` is added to the names of finished pieces, and what has to
+be known about them without the secret key is in sealed.jsonl next to them. A `.part` is readable.
+
 A file is over when its last event says so, or when an empty piece follows. That happens after a
 crash of the server, which has no time to write such an event.
 
@@ -28,6 +31,7 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 import struct
 import zlib
 from collections.abc import Iterator
@@ -38,7 +42,9 @@ from pathlib import Path
 from typing import IO, Any
 
 from .config import Config
+from .crypto import SUFFIX, NoKey, is_sealed, open_gzip
 from .manifest import Run, from_iso, load_state
+from .sealed import Sealer, changed_since, drop_facts, facts, only_facts, seal_log_file
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +75,7 @@ ARTIFICIAL = 0x20  # made up for a replica, not in the file
 
 # Names that begin with a dot are files that are still being written.
 _PIECE = re.compile(
-    r"(?P<file>[^./\0][^/\0]*\.(?P<number>\d{6,}))\.(?P<start>\d{12,})\.(?P<kind>gz|part)"
+    r"(?P<file>[^./\0][^/\0]*\.(?P<number>\d{6,}))\.(?P<start>\d{12,})\.(?P<kind>gz\.age|gz|part)"
 )
 _SERIES = re.compile(r"\d{8}T\d{6}Z")
 _SERVER = re.compile(r"[0-9a-f-]{12,36}")
@@ -177,24 +183,51 @@ class Piece:
         match = _PIECE.fullmatch(path.name)
         if not match:
             return None
-        kind = match["kind"] == "gz"
-        return cls(path, match["file"], int(match["number"]), int(match["start"]), kind)
+        packed = match["kind"] != "part"
+        return cls(path, match["file"], int(match["number"]), int(match["start"]), packed)
 
     @property
     def key(self) -> tuple[int, int]:
         return self.number, self.start
 
     def open(self) -> IO[bytes]:
-        return gzip.open(self.path) if self.packed else self.path.open("rb")
+        return open_gzip(self.path) if self.packed else self.path.open("rb")
 
     @property
     def length(self) -> int:
         """Bytes in it, unpacked. gzip writes that at the end of a file."""
         if not self.packed:
             return self.path.stat().st_size
+        if is_sealed(self.path):
+            return self.facts["length"]
         with self.path.open("rb") as fh:
             fh.seek(-4, os.SEEK_END)
             return struct.unpack("<I", fh.read(4))[0]
+
+    @property
+    def facts(self) -> dict[str, Any]:
+        """length, created (of a first piece), last and last_at (type and time of the last event).
+
+        For an encrypted piece they were written down, so this needs no key.
+        """
+        known = facts(self.path) if is_sealed(self.path) else {}
+        return known if "length" in known else self.look()
+
+    def look(self) -> dict[str, Any]:
+        """Read all of it to find the same out."""
+        found: dict[str, Any] = {"length": 0}
+        try:
+            with self.open() as fh:
+                if not fh.peek(1):
+                    return found
+                for offset, raw in _walk(self, fh):
+                    timestamp, kind, *_ = split_header(raw)
+                    if offset == FIRST:
+                        found["created"] = timestamp
+                    found.update(last=kind, last_at=timestamp, length=fh.tell())
+        except (EOFError, zlib.error, gzip.BadGzipFile) as exc:
+            raise BinlogError(f"{self.path.name}: damaged: {exc}") from exc
+        return found
 
     @property
     def end(self) -> int:
@@ -343,11 +376,13 @@ class Series:
         pieces = self.files.get(number)
         if not pieces or pieces[0].start != FIRST:
             return None
+        if is_sealed(pieces[0].path) and "created" in (known := facts(pieces[0].path)):
+            return known["created"]
         try:
             with pieces[0].open() as fh:
                 for _, raw in _walk(pieces[0], fh):
                     return split_header(raw)[0]
-        except (BinlogError, OSError):
+        except (BinlogError, NoKey, OSError):
             pass
         return None
 
@@ -384,7 +419,10 @@ class Series:
         try:
             fh = piece.open()
         except FileNotFoundError:  # it was packed a moment ago
-            piece = Piece.of(piece.path.with_name(piece_name(piece.file, piece.start)))
+            packed = piece.path.with_name(piece_name(piece.file, piece.start))
+            if not packed.exists():
+                packed = packed.with_name(f"{packed.name}{SUFFIX}")
+            piece = Piece.of(packed)
             fh = piece.open()
         with fh:
             if piece.packed and not piece.length:
@@ -409,8 +447,12 @@ class Series:
         previous: Piece | None = None
         for piece in self.pieces:
             if previous and previous.number == piece.number:
-                if previous.end != piece.start:
-                    found.append((piece.number, previous.end, piece.file))
+                try:
+                    end = previous.end
+                except NoKey:  # sealed.jsonl is lost, and without the key nobody can tell
+                    end = previous.start
+                if end != piece.start:
+                    found.append((piece.number, end, piece.file))
             else:
                 if piece.start != FIRST:
                     found.append((piece.number, FIRST, piece.file))
@@ -532,6 +574,38 @@ def find_series(folder: Path, mark: Mark) -> Series | None:
 # ----------------------------------------------------------------------------- checking, clean-up
 
 
+def _check(piece: Piece, checksum: bool | None) -> bool | None:
+    """Without the secret key, only the checksum of an encrypted piece can be compared."""
+    try:
+        return check_piece(piece.path, checksum)
+    except NoKey:
+        if changed_since(piece.path):
+            raise BinlogError(f"{piece.path.name}: checksum does not match") from None
+        return None
+
+
+def _plain_pieces(folder: Path) -> list[Piece]:
+    pieces = [piece for series in all_series(folder) for piece in series.pieces]
+    return [piece for piece in pieces if piece.packed and not is_sealed(piece.path)]
+
+
+def unsealed(folder: Path) -> int:
+    return len(_plain_pieces(folder))
+
+
+def seal_archive(folder: Path, sealer: Sealer) -> int:
+    """Encrypt what was received before encryption was turned on. Returns the number of pieces."""
+    pieces = _plain_pieces(folder)
+    for piece in pieces:
+        check_piece(piece.path)
+        target = piece.path.with_name(f"{piece.path.name}{SUFFIX}")
+        seal_log_file(sealer, piece.path, target, **piece.look())
+        if sealer.readable:
+            check_piece(target)
+        piece.path.unlink()
+    return len(pieces)
+
+
 def check_archive(folder: Path) -> list[str]:
     """Read every finished piece again. A damaged one is renamed, so that it counts as missing."""
     problems = []
@@ -540,7 +614,7 @@ def check_archive(folder: Path) -> list[str]:
         checksum = None
         for piece in packed:
             try:
-                checksum = check_piece(piece.path, None if piece.start == FIRST else checksum)
+                checksum = _check(piece, None if piece.start == FIRST else checksum)
             except BinlogError as exc:
                 log.error("binary log: %s", exc)
                 problems.append(str(exc))
@@ -585,17 +659,20 @@ def prune_archive(
     errors, count = [], 0
     every = all_series(folder)
     for series in every:
+        gone = []
         for piece in series.pieces:
             if (series.name, piece.number) >= min(marks) or not piece.packed:
                 continue
             try:
                 if not dry_run:
                     piece.path.unlink()
+                    gone.append(piece.path.name)
                 count += 1
             except OSError as exc:
                 errors.append(f"cannot delete {piece.path.name}: {exc.strerror}")
-        if not dry_run and series is not every[-1] and not any(series.folder.iterdir()):
-            series.folder.rmdir()
+        drop_facts(series.folder, gone)
+        if gone and series is not every[-1] and only_facts(series.folder):
+            shutil.rmtree(series.folder)
     if count:
         log.info("%s %d piece(s) of binary log", "would delete" if dry_run else "deleted", count)
     return count, reason, errors

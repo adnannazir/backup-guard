@@ -58,7 +58,18 @@ A standby works as a source, for dumps and for physical backups.
 | `lock_timeout` | `10m` | How long to wait for a table that someone else has locked. Not used for Oracle, whose exports do not wait for locks |
 | `mysqldump_args` | `[]` | Extra arguments for every `mysqldump` or `mariadb-dump`, e.g. `["--ignore-table=audit_log"]`. Only arguments that cannot spoil the backup are accepted; the error message lists them |
 | `block_ddl` | `false` | MySQL and MariaDB: `CREATE`, `ALTER` and `DROP` wait on the whole server while a database is dumped. See [MySQL and MariaDB](mysql.md#changes-to-tables-during-a-dump) |
+| `encryption` | none | Encrypt the backups on this disk too. See the next table and [Encrypted backups](encryption.md) |
 | `pg_dump_args` | `[]` | Extra arguments for every `pg_dump`, e.g. `["--exclude-table-data=audit.*"]`. Arguments that would leave out all data or change the format are refused |
+
+`backup.encryption` needs the `encryption` extra (`pip install 'backup-guard[all]'`). **Without the secret key,
+nobody can read the backups.** [Read this first](encryption.md#if-the-secret-key-is-lost-the-backups-are-lost).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `recipients` | none | Public keys: `age1...`, `ssh-ed25519 ...` or `ssh-rsa ...`. Any of the matching secret keys opens the backups, so name two |
+| `recipients_file` | none | More public keys, one per line |
+| `identity_file` | none | File with the secret key. Not needed to make backups, but for [restore tests](encryption.md#with-or-without-the-secret-key-on-the-backup-server). Without it, these have to be turned off |
+| `work_dir` | in the storage folder | Files are written here until they are encrypted. A RAM disk or an encrypted disk keeps them off the backup disk |
 
 ## `physical` (optional): copies of the whole server
 
@@ -179,7 +190,7 @@ Needs the `s3` extra, and `encryption` for encrypted copies (`pip install 'backu
 | `storage_class` | none | E.g. `STANDARD_IA`. Classes that must be thawed first, such as `GLACIER`, cannot be fetched or tested directly |
 | `sse`, `sse_kms_key_id` | none | Encryption by the storage service: `AES256` or `aws:kms` |
 | `checksums` | `true` | Send a SHA-256 with each part, so the service checks what it receives. Turn off if it refuses them |
-| `encryption` | none | See the next table |
+| `encryption` | same as `backup.encryption` | See the next table |
 | `prune` | `true` | `false` never deletes off-site. Use it with keys that may not delete |
 | `retention` | same as `retention` | For off-site dumps |
 | `physical_retention` | same as `physical.retention` | For off-site physical backups |
@@ -192,6 +203,9 @@ Needs the `s3` extra, and `encryption` for encrypted copies (`pip install 'backu
 | `recipients` | Public keys, any of whose secret keys can read the copies: `age1...`, `ssh-ed25519 ...` or `ssh-rsa ...` |
 | `recipients_file` | More public keys, one per line |
 | `identity_file` | The secret key. Only needed for `fetch` and `restore_test_every`. Leave it out if you can: then this machine can write copies but not read them |
+
+This is for encryption off-site only. When the local backups are [encrypted](encryption.md) too, leave it out: the
+same keys are used, and files that are encrypted already go off-site as they are.
 
 Make a key pair with `backup-guard keygen -o secret.key`. **Keep the secret key in two safe places away
 from this machine and the bucket. Without it the copies are lost.**

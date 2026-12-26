@@ -72,13 +72,14 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 | **Verify** | SHA-256 of every file; each dump must be readable to its end, and so must each server copy; for PostgreSQL, every file has to match its own `backup_manifest`. Kept backups are read again every week |
 | **Restore test** | Dumps are restored into a scratch server: every table, exact row counts of the very same dump, indexes, constraints, views, stored code, and your own SQL checks. Server copies are started in isolation, opened, and checked page by page. For the WAL and the binary log, a copy is recovered to one exact position and every table compared with what the server held there |
 | **Off-site copy** | Any S3-compatible storage. Encrypted before it leaves with a public key, so the secret key does not have to be on the backup server. The off-site copy can be restore-tested too |
+| **Encryption** | The backups on your own disk can be encrypted too, in the [age](https://age-encryption.org) format, together with the WAL and the binary log. Making them needs only a public key. [What to know first](https://github.com/adnannazir/backup-guard/blob/main/docs/encryption.md) |
 | **Retention** | Daily, weekly and monthly, separately for dumps, server copies and off-site copies |
 | **Restore** | One command for a database or a whole server, always into something new. It never overwrites |
 | **Alerts** | Email, Slack, JSON webhook, healthchecks.io-style ping |
 | **Monitoring** | Terminal status, HTML page, JSON, Prometheus metrics |
 
 Nothing is locked in: the files are ordinary `pg_dump` archives, SQL or Data Pump files packed with gzip,
-tar files of server copies and [age](https://age-encryption.org) files, so you can
+tar files of server copies, inside age files if you encrypt them, so you can
 [restore by hand](https://github.com/adnannazir/backup-guard/blob/main/docs/restore.md#without-backup-guard) without this tool.
 
 ## Install
@@ -106,7 +107,7 @@ docker run --rm -v ./backup-guard.yml:/etc/backup-guard/backup-guard.yml:ro \
 ```
 
 The images are for x86-64 and ARM64. To stay on one version of backup-guard, put it in front, like
-`0.8.0-postgres-17`. `latest` is the image for PostgreSQL 19.
+`0.9.0-postgres-17`. `latest` is the image for PostgreSQL 19.
 
 **pip.** Needs the client programs of your database on the PATH. For Oracle, none are needed:
 
@@ -136,6 +137,9 @@ source:
 backup:
   storage: /var/backups/pg
   min_free_space_gb: 20
+  # encryption:                     # optional: encrypt the backups on this disk too
+  #   recipients: [age1..., age1...]
+  #   identity_file: /etc/backup-guard/secret.key
 
 retention: {daily: 7, weekly: 4, monthly: 6}
 
@@ -226,6 +230,8 @@ more servers, use one config file each.
 | `backup-guard receive-wal`, `backup-guard receive-binlog` | Receive the log of the server all the time, for recovery to any moment. `schedule` does it by itself |
 | `backup-guard push`, `backup-guard fetch [RUN] -o FOLDER` | Copy to, or bring back from, off-site storage |
 | `backup-guard keygen -o FILE` | Make a key pair for encryption |
+| `backup-guard encrypt [RUN] [--dry-run]` | Encrypt backups from before `backup.encryption` was set |
+| `backup-guard decrypt FILE -o FILE` | Open one file of an encrypted backup by hand |
 | `backup-guard prune [--dry-run] [--remote]` | Apply the retention rules |
 | `backup-guard delete RUN` | Delete one backup, for example a damaged one. Not one that others build on |
 | `backup-guard report`, `backup-guard metrics` | Write the HTML page, print the metrics |
@@ -277,8 +283,8 @@ on their way. [The statements are here](https://github.com/adnannazir/backup-gua
   not InnoDB, and FLOAT columns. There are [some for Oracle](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md#good-to-know).
 - **Passwords of database users** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
   Set them again after rebuilding a server from dumps. Physical backups contain them.
-- **Local backups are not encrypted**, only the off-site copies. Protect the storage folder and
-  its disk.
+- **Local backups are not encrypted** unless you set `backup.encryption`. If you do, and lose the secret key,
+  nobody can read them any more. [Keep a second key elsewhere](https://github.com/adnannazir/backup-guard/blob/main/docs/encryption.md#if-the-secret-key-is-lost-the-backups-are-lost).
 
 ## Documentation
 
@@ -286,6 +292,7 @@ on their way. [The statements are here](https://github.com/adnannazir/backup-gua
 - [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md): versions, rights, the scratch server, limits
 - [Oracle Database](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md): versions, rights, how the files travel, limits, RMAN
 - [Incremental backups](https://github.com/adnannazir/backup-guard/blob/main/docs/incremental.md) of PostgreSQL 17 and newer
+- [Encrypted backups](https://github.com/adnannazir/backup-guard/blob/main/docs/encryption.md): keys, what stays readable, older backups
 - Recovery to an exact moment: [PostgreSQL](https://github.com/adnannazir/backup-guard/blob/main/docs/point-in-time.md),
   [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql-point-in-time.md)
 - [Restoring](https://github.com/adnannazir/backup-guard/blob/main/docs/restore.md): what to do when you need a backup, with and without this tool
@@ -294,9 +301,9 @@ on their way. [The statements are here](https://github.com/adnannazir/backup-gua
 - [Upgrading from 0.1](https://github.com/adnannazir/backup-guard/blob/main/docs/upgrade-0.2.md)
 - [Security](https://github.com/adnannazir/backup-guard/blob/main/SECURITY.md), [Contributing](https://github.com/adnannazir/backup-guard/blob/main/CONTRIBUTING.md), [Changelog](https://github.com/adnannazir/backup-guard/blob/main/CHANGELOG.md)
 
-## Roadmap
+## Ideas for later
 
-- Encryption of the local copies
+- Recovery to an exact moment for Oracle
 
 ## License
 

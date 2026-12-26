@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from backup_guard import secrets
+from backup_guard.config import Config
+from backup_guard.crypto import generate_key, keyring
 from backup_guard.manifest import RUN_ID_FORMAT, Run
 
 from . import clusters, mysql_servers, oracle_servers
@@ -68,6 +71,20 @@ def make_run(
     return Run.load(path)
 
 
+def files_with(folder: Path, word: bytes) -> list[str]:
+    """The files in which anyone who gets hold of the disk could read this word."""
+    found = []
+    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+        raw = path.read_bytes()
+        try:  # as far as it goes, for one that is still growing
+            raw += zlib.decompressobj(31).decompress(raw)
+        except zlib.error:
+            pass
+        if word in raw or word.decode().encode("utf-16-le") in raw:
+            found.append(str(path.relative_to(folder)))
+    return found
+
+
 @pytest.fixture
 def storage(tmp_path: Path) -> Path:
     path = tmp_path / "backups"
@@ -76,10 +93,44 @@ def storage(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def _forget_secrets():
-    secrets.reset()
+def _forget_secrets(_everything_encrypted):
+    def reset() -> None:
+        secrets.reset()
+        keyring.clear()
+        keyring.use(_everything_encrypted)
+
+    reset()
     yield
-    secrets.reset()
+    reset()
+
+
+@pytest.fixture
+def plain_files(_everything_encrypted):
+    """For tests that look into the files themselves, or that count on having no key."""
+    if _everything_encrypted:
+        pytest.skip("this one is about files that are not encrypted")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _everything_encrypted(tmp_path_factory):
+    """With BACKUP_GUARD_TEST_ENCRYPTED=1, all tests work with encrypted local backups."""
+    if not os.environ.get("BACKUP_GUARD_TEST_ENCRYPTED"):
+        yield None
+        return
+    key = tmp_path_factory.mktemp("key") / "secret.txt"
+    encryption = {"recipients": [generate_key(key)], "identity_file": str(key)}
+    original = Config.model_validate.__func__
+
+    def validate(cls, data, **more):
+        if "encryption" in (data.get("remote") or {}):  # these tests have keys of their own
+            backup = {k: v for k, v in data["backup"].items() if v != encryption}
+        else:
+            backup = {"encryption": encryption, **data["backup"]}
+        return original(cls, {**data, "backup": backup}, **more)
+
+    Config.model_validate = classmethod(validate)
+    yield key
+    Config.model_validate = classmethod(original)
 
 
 # --- real PostgreSQL servers -------------------------------------------------------------------

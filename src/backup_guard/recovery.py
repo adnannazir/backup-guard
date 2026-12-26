@@ -23,6 +23,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .crypto import SUFFIX, is_sealed, open_file, plain_name
+from .durations import human_size
 from .manifest import Run, from_iso, is_good, iso
 from .secrets import child_env
 from .wal import (
@@ -44,6 +46,8 @@ log = logging.getLogger(__name__)
 
 # Segments that are unpacked at a time for reading: 128 MB, unless their size was changed.
 WINDOW = 8
+# The folder in a new data directory with the WAL from an encrypted archive.
+READABLE_WAL = "backup-guard-wal"
 
 _LSN = r"lsn: ([0-9A-F]+/[0-9A-F]+)"
 _ANY = re.compile(_LSN)
@@ -97,6 +101,7 @@ class Reach:
     last: tuple[datetime | None, int] | None = None
     after: bool = True  # a position is followed by at least one more record
     tablespaces: list[tuple[int, str]] = field(default_factory=list)  # created where, and folder
+    stop: int | None = None  # the position of the goal, when it is in this WAL
 
 
 def _waldump(
@@ -126,15 +131,15 @@ def _waldump(
 
 def _still(path: Path) -> Path:
     """Where a finished segment is now: the receiver may have moved it into the archive."""
-    if not path.exists() and path.parent.name == INCOMING:
-        return path.parent.parent / path.name
-    return path
+    folder = path.parent.parent if path.parent.name == INCOMING else path.parent
+    moved = [folder / path.name, folder / f"{path.name}{SUFFIX}"]
+    return next((place for place in (path, *moved) if place.exists()), moved[0])
 
 
 def _received(path: Path) -> bytes:
     """What there is of an unfinished segment, also when it was finished a moment ago."""
-    finished = path.with_name(path.name.removesuffix(".partial"))
-    for place in (path, finished, _still(finished), path):
+    finished = path.with_name(plain_name(path.name).removesuffix(".partial"))
+    for place in (path, finished, _still(finished), _still(path)):
         try:
             return read_partial(place)
         except FileNotFoundError:
@@ -216,6 +221,7 @@ def read_ahead(chain: Chain, start: int, goal: Goal, program: Path, work: Path) 
                 before = [lsn for lsn in records if lsn < goal.lsn]
                 reach.after = len(before) < len(records)
                 reach.last = (None, before[-1]) if before else None
+            reach.stop = stop
             if stop is not None and goal.lsn is None:
                 reach.found = True
                 break
@@ -288,6 +294,13 @@ class Plan:
     settings: dict[str, str]
     lines: list[str] = field(default_factory=list)
     tablespaces: list[str] = field(default_factory=list)
+    stop: int | None = None  # where replay stops, if that is known: later WAL is not needed
+    archive: Archive | None = None
+
+    @property
+    def sealed(self) -> bool:
+        """PostgreSQL fetches the WAL itself, and it cannot decrypt."""
+        return any(is_sealed(_still(path)) for _, path in self.chain.files)
 
 
 def consistent_at(run: Run) -> datetime | None:
@@ -401,7 +414,7 @@ def make_plan(
     else:
         lines.append("no transaction ended between the backup and that moment")
     folders = [folder for _, folder in reach.tablespaces]
-    return Plan(chain, _settings(archive, chain, target), lines, folders)
+    return Plan(chain, _settings(archive, chain, target), lines, folders, reach.stop, archive)
 
 
 def _stop_at(lsn: int) -> dict[str, str]:
@@ -482,6 +495,28 @@ def config_lines(settings: dict[str, str]) -> str:
     return "".join(f"{name} = {quoted(value)}\n" for name, value in settings.items())
 
 
+def _readable_wal(plan: Plan, data_dir: Path) -> Path:
+    """Decrypt the WAL that is needed into the new data directory, for PostgreSQL to fetch it."""
+    chain = plan.chain
+    needed = chain.files
+    if plan.stop is not None:  # one more, because the record at the end may reach into it
+        needed = needed[: max(0, plan.stop // chain.size - chain.first + 2)]
+    folder = data_dir / READABLE_WAL
+    folder.mkdir(mode=0o700)
+    size = sum(_still(path).stat().st_size for _, path in needed)
+    if (free := shutil.disk_usage(folder).free) < size:
+        raise WalError(
+            f"the decrypted WAL needs {human_size(size)} in {folder}, {human_size(free)} is free"
+        )
+    for name, path in needed:
+        target = folder / f"{name}.gz"
+        with open_file(_still(path)) as source, target.open("wb") as out:
+            shutil.copyfileobj(source, out, 1024 * 1024)
+    for path in plan.archive.history_files().values():
+        shutil.copyfile(path, folder / path.name)
+    return folder
+
+
 def install(plan: Plan, data_dir: Path) -> None:
     """Make an unpacked cluster ready to recover: the unfinished segment and the signal file.
 
@@ -496,6 +531,8 @@ def install(plan: Plan, data_dir: Path) -> None:
         if not target.exists() or len(received) > len(target.read_bytes().rstrip(b"\0")):
             target.write_bytes(received.ljust(plan.chain.size, b"\0"))
             target.chmod(0o600)
+    if plan.sealed:
+        plan.settings["restore_command"] = fetch_command(_readable_wal(plan, data_dir))
     # A backup of a standby would go on being one, and never stop at the goal.
     (data_dir / "standby.signal").unlink(missing_ok=True)
     (data_dir / "recovery.signal").touch(mode=0o600)

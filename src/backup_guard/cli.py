@@ -9,12 +9,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -28,11 +29,12 @@ from .binlog import BinlogError, Position
 from .binlog import covered_until as binlog_covered_until
 from .binlog_replay import Goal as ServerGoal
 from .config import Config, ConfigError, load_config
-from .crypto import CryptoError, generate_key
+from .crypto import CryptoError, generate_key, is_sealed, keyring, open_file
 from .cycle import (
     crashed,
     do_backup,
     do_cycle,
+    do_encrypt,
     do_prune,
     do_push,
     do_recovery_test,
@@ -56,11 +58,12 @@ from .mysql_physical import layout, program_for
 from .mysql_physical_test import restore_folder
 from .physical import ArchiveError
 from .receiver import receiver_for, receiving
-from .recovery import Goal, choose_run, parse_moment
+from .recovery import READABLE_WAL, Goal, choose_run, parse_moment
 from .remote import RemoteError, RemoteStore, fetch_binlog, fetch_wal
 from .report import render_text, write_report
 from .restore import RestoreError, plan_recovery, refuse_bad, restore_cluster, restore_logical
 from .retention import delete_run
+from .sealed import prepare, sealed_files
 from .secrets import MaskFilter, mask
 from .status import check_health
 from .tools import ToolError
@@ -97,6 +100,7 @@ class Ctx:
             except ConfigError as exc:
                 click.echo(f"config error: {exc}", err=True)
                 sys.exit(EXIT_CONFIG)
+            prepare(self._cfg)
         return self._cfg
 
 
@@ -175,6 +179,18 @@ def _storage(cfg: Config) -> Iterator[None]:
 def _runs(cfg: Config) -> list[Run]:
     return list_runs(cfg.backup.storage, source_key=cfg.source.key)
 
+
+def _use_identity(_ctx: click.Context, _param: click.Parameter, value: Path | None) -> None:
+    keyring.use(value)
+
+
+identity_option = click.option(
+    "--identity",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    expose_value=False,
+    callback=_use_identity,
+    help="File with the age or SSH secret key, for an encrypted backup.",
+)
 
 kind_option = click.option(
     "--type",
@@ -259,7 +275,9 @@ def list_command(ctx: Ctx, remote: bool, as_json: bool) -> None:
         click.echo(json.dumps(rows, indent=2))
         return
     for row in rows:
-        names = ", ".join(row["databases"] or []) or ("encrypted" if row["encrypted"] else "")
+        names = ", ".join(row["databases"] or [])
+        if row["encrypted"]:
+            names = f"{names} (encrypted)".strip()
         kind = "changes" if row["incremental_of"] else row["type"]
         click.echo(
             f"{row['run_id']}  {kind:<8}  {row['status']:<10}  "
@@ -273,6 +291,7 @@ def list_command(ctx: Ctx, remote: bool, as_json: bool) -> None:
 @click.argument("run_id", required=False)
 @click.option("--all", "all_runs", is_flag=True, help="Verify every backup, not just the newest.")
 @click.option("--remote", is_flag=True, help="Download the off-site copy and check that.")
+@identity_option
 @pass_ctx
 def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
     """Check checksums and readability of a backup (default: the newest)."""
@@ -287,6 +306,7 @@ def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
         return chosen
 
     problems: list[str] = []
+    unread = 0
     try:
         if remote:
             store = RemoteStore(cfg)
@@ -303,7 +323,9 @@ def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
             with _storage(cfg):
                 targets = choose(_runs(cfg))
                 for r in targets:
-                    found = verify_run(r)["problems"]
+                    result = verify_run(r)
+                    found = result["problems"]
+                    unread += "not_read" in result
                     if r.broken and not found:
                         found = [r.broken]
                     problems += [f"{r.run_id}: {p}" for p in found]
@@ -311,6 +333,10 @@ def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
         _fail(str(exc))
     ok = not problems
     click.echo(f"verified {len(targets)} backup(s): {'ok' if ok else 'PROBLEMS'}")
+    if unread:
+        click.echo(
+            f"  only the checksums of {unread} of them: the secret key is needed to look inside"
+        )
     for p in problems:
         click.echo(f"  ! {p}")
     if not ok:
@@ -336,6 +362,7 @@ def _need_log(cfg: Config, wal: bool, binlog: bool) -> None:
 @click.option("--remote", is_flag=True, help="Fetch the off-site copy and test that.")
 @click.option("--wal", is_flag=True, help="PostgreSQL: recover to an exact moment and compare.")
 @click.option("--binlog", is_flag=True, help="The same for MySQL and MariaDB.")
+@identity_option
 @pass_ctx
 def restore_test(
     ctx: Ctx, run_id: str | None, kind: str | None, remote: bool, wal: bool, binlog: bool
@@ -379,7 +406,10 @@ def restore_test(
 
 def _choose_run(ctx: Ctx, run_id: str | None, folder: Path | None, kind: str) -> Run:
     if folder:
-        return Run.load(folder.resolve())
+        found = Run.load(folder.resolve())
+        if sealed_files(found) and not keyring and ctx.config_path.is_file():
+            ctx.cfg  # noqa: B018 - it may name the file with the secret key
+        return found
     cfg = ctx.cfg
     found = find_run(_runs(cfg), run_id, kind)
     if found is None:
@@ -407,6 +437,7 @@ force_option = click.option("--force", is_flag=True, help="Use a backup that is 
 @click.option("--password-env", help="Variable that holds the server's password.")
 @click.option("-j", "--jobs", type=click.IntRange(1, 64), default=1, show_default=True)
 @click.option("--no-owner", is_flag=True, help="Give everything to the connecting user.")
+@identity_option
 @from_option
 @force_option
 @pass_ctx
@@ -477,6 +508,7 @@ def restore(
     type=click.Path(path_type=Path, file_okay=False),
     help="Where the pieces of an incremental backup are unpacked (default: next to DATA_DIR).",
 )
+@identity_option
 @from_option
 @force_option
 @pass_ctx
@@ -572,6 +604,7 @@ def restore_cluster_command(
         "     they are not part of the data directory.\n"
         f"  3. Start it with: pg_ctl -D {data_dir} start"
         + (_AFTERWARDS if plan else "")
+        + (_READABLE.format(data_dir / READABLE_WAL) if plan and plan.sealed else "")
         + (_PAUSED if pause else "")
     )
 
@@ -646,6 +679,9 @@ _AFTERWARDS = """
      It replays the WAL first. The server log says when it has arrived ("recovery stopping") and
      when it is open for writing ("archive recovery complete"). Keep the WAL folder where it is
      until then."""
+_READABLE = """
+     The WAL that it replays is in {}, decrypted. Delete that
+     folder when the server is open for writing."""
 _PAUSED = """
   4. It stays read-only at that moment. To open it: select pg_wal_replay_resume();"""
 
@@ -693,6 +729,7 @@ def _goal(
     type=click.Path(path_type=Path, exists=True, file_okay=False),
     help="Folder with the binary log (default: the folder `binlog` next to the backup).",
 )
+@identity_option
 @from_option
 @force_option
 @pass_ctx
@@ -794,11 +831,7 @@ def push(ctx: Ctx, run_id: str | None) -> None:
     type=click.Path(path_type=Path, file_okay=False),
     help="Folder to put the run in.",
 )
-@click.option(
-    "--identity",
-    type=click.Path(path_type=Path, exists=True, dir_okay=False),
-    help="File with the age or SSH secret key.",
-)
+@identity_option
 @click.option("--wal", is_flag=True, help="Also the WAL after it, for restore-cluster --to-...")
 @click.option("--binlog", is_flag=True, help="Also the binary log, to recover to a moment.")
 @kind_option
@@ -807,7 +840,6 @@ def fetch(
     ctx: Ctx,
     run_id: str | None,
     output: Path,
-    identity: Path | None,
     wal: bool,
     binlog: bool,
     kind: str | None,
@@ -827,11 +859,11 @@ def fetch(
             _fail(f"no such backup in {store.describe()}{others}")
         if wal and found.type != "physical":
             _fail(f"{run_id} is a logical backup; WAL goes with physical ones")
-        fetched = store.fetch(found.run_id, output, identity)
+        fetched = store.fetch(found.run_id, output)
         if wal:
-            count, folder = fetch_wal(cfg, fetched, identity)
+            count, folder = fetch_wal(cfg, fetched)
         if binlog:
-            count, folder = fetch_binlog(cfg, fetched, identity)
+            count, folder = fetch_binlog(cfg, fetched)
     except (RemoteError, CryptoError, WalError, BinlogError, OSError) as exc:
         _fail(str(exc))
     click.echo(f"fetched and verified {fetched.run_id} in {fetched.path}")
@@ -853,13 +885,76 @@ def fetch(
     help="New file for the secret key.",
 )
 def keygen(output: Path) -> None:
-    """Make a key pair for encrypted off-site copies.
+    """Make a key pair for encrypted backups and off-site copies.
 
-    Prints the public key for remote.encryption.recipients. Keep the file somewhere other
-    than the backup server and the bucket: without it, nobody can read the copies.
+    Prints the public key, which goes into `recipients`. Keep a copy of the file somewhere other
+    than the backup server and the bucket: without it, nobody can read the backups.
     """
     try:
         click.echo(generate_key(output))
+    except (CryptoError, OSError) as exc:
+        _fail(str(exc))
+
+
+@main.command()
+@click.argument("run_id", required=False)
+@click.option("--dry-run", is_flag=True, help="Show what would be encrypted.")
+@pass_ctx
+def encrypt(ctx: Ctx, run_id: str | None, dry_run: bool) -> None:
+    """Encrypt local backups that were made before backup.encryption was set.
+
+    Without RUN_ID all of them, and the WAL or binary log that was received. The readable files are
+    deleted, each one after its encrypted copy is safely on disk.
+    """
+    cfg = ctx.cfg
+    if not cfg.backup.encryption:
+        _fail("backup.encryption is not configured", EXIT_CONFIG)
+    with _storage(cfg):
+        if run_id and find_run(_runs(cfg), run_id) is None:
+            _fail(f"no backup {run_id}")
+        try:
+            done, problems = do_encrypt(cfg, run_id, dry_run)
+        except (CryptoError, ConfigError) as exc:
+            _fail(str(exc))
+    for line in done:
+        click.echo(f"{'would encrypt' if dry_run else 'encrypted'} {line}")
+    if not done and not problems:
+        click.echo("nothing to encrypt")
+    if problems:
+        _fail("\n".join(problems))
+
+
+@main.command()
+@click.argument("file", type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option(
+    "-o",
+    "--output",
+    required=True,
+    type=click.Path(path_type=Path, dir_okay=False, allow_dash=True),
+    help="New file for the contents, or - for the standard output.",
+)
+@identity_option
+@pass_ctx
+def decrypt(ctx: Ctx, file: Path, output: Path) -> None:
+    """Decrypt one file of a backup, like `age --decrypt` does."""
+    if not is_sealed(file):
+        raise click.UsageError(f"{file} is not encrypted: its name does not end with .age")
+    if not keyring and ctx.config_path.is_file():
+        ctx.cfg  # noqa: B018 - it may name the file with the secret key
+    to_file = str(output) != "-"
+    try:
+        with open_file(file) as source:
+            first = source.read(1024 * 1024)  # before a file is made, because the key may not fit
+            with output.open("xb") if to_file else nullcontext(sys.stdout.buffer) as out:
+                try:
+                    out.write(first)
+                    shutil.copyfileobj(source, out, 1024 * 1024)
+                except BaseException:
+                    if to_file:
+                        output.unlink()
+                    raise
+    except FileExistsError:
+        _fail(f"{output} already exists; it was not changed")
     except (CryptoError, OSError) as exc:
         _fail(str(exc))
 

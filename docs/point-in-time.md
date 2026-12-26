@@ -100,7 +100,8 @@ backup is a good idea.
 
 ### Without backup-guard
 
-Unpack the backup [by hand](restore.md#without-backup-guard). Then add this to `postgresql.auto.conf`
+Decrypt the backup and the WAL, if they are [encrypted](encryption.md#without-backup-guard). Unpack the backup
+[by hand](restore.md#without-backup-guard). Then add this to `postgresql.auto.conf`
 in the data directory, with an empty file named `recovery.signal` next to it:
 
 ```

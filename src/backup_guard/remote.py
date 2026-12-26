@@ -7,6 +7,9 @@
 A folder without manifest.json is an unfinished upload and never counts as a backup. The
 plain manifest.json holds only what listing and clean-up need: sizes, checksums and dates.
 
+Files that are encrypted already on this disk go there as they are, under the same names. Then
+everything else is encrypted for the same keys.
+
 With physical.wal, the WAL archive is there as well:
 
     <prefix>/wal/<system identifier>/000000010000000000000005.gz.age
@@ -48,7 +51,16 @@ from .binlog import (
 )
 from .binlog import archive_folder as binlog_folder
 from .config import Config, RemoteConfig
-from .crypto import CryptoError, decrypt_file, encrypt_file, load_identities, parse_recipients
+from .crypto import (
+    SUFFIX,
+    decrypt_file,
+    encrypt_file,
+    is_sealed,
+    keyring,
+    load_identities,
+    parse_recipients,
+    plain_name,
+)
 from .durations import human_size
 from .manifest import (
     MANIFEST,
@@ -68,6 +80,7 @@ from .manifest import (
     write_json_atomic,
 )
 from .retention import PrunePlan, plan_prune, restore_failed
+from .sealed import add_facts, prepare, sealed_files
 from .secrets import mask
 from .verify import file_problem, verify_run
 from .wal import (
@@ -142,6 +155,10 @@ def connect(cfg: RemoteConfig):
     )
 
 
+def _keys(identity_file: Path | None) -> list[Any]:
+    return load_identities(identity_file) if identity_file else keyring.keys()
+
+
 @dataclass
 class Listing:
     runs: list[Run] = field(default_factory=list)  # complete ones, oldest first
@@ -159,6 +176,8 @@ class RemoteStore:
             raise RemoteError("remote is not configured")
         self.cfg = cfg
         self.remote = cfg.remote
+        self.encryption = cfg.offsite_encryption
+        prepare(cfg)
         self.client = connect(cfg.remote)
         self.bucket = cfg.remote.bucket
         self.prefix = cfg.remote.prefix.strip("/")
@@ -279,7 +298,7 @@ class RemoteStore:
         if not is_good(run):
             raise RemoteError(f"run {run.run_id} is not good; it was not copied off-site")
         self._refuse_to_overwrite(run.run_id)
-        enc = self.remote.encryption
+        enc = self.encryption
         recipients = parse_recipients(enc.all_recipients()) if enc else None
         started = utcnow()
         files: list[dict[str, Any]] = []
@@ -346,8 +365,9 @@ class RemoteStore:
         self, run: Run, path: Path, expected: str, temp: Path, recipients: list | None
     ) -> dict[str, Any]:
         changed = f"{path.name} does not match its checksum; it was not copied off-site"
-        if recipients:
-            upload = temp / f"{path.name}.age"
+        encrypting = recipients and not is_sealed(path)
+        if encrypting:
+            upload = temp / f"{path.name}{SUFFIX}"
             if encrypt_file(path, upload, recipients) != expected:
                 raise RemoteError(changed)
         else:
@@ -360,9 +380,9 @@ class RemoteStore:
             "name": upload.name,
             "plain": path.name,
             "size": upload.stat().st_size,
-            "sha256": sha256_file(upload) if recipients else expected,
+            "sha256": sha256_file(upload) if encrypting else expected,
         }
-        if recipients:
+        if encrypting:
             upload.unlink()
         return result
 
@@ -405,8 +425,9 @@ class RemoteStore:
     def fetch(self, run_id: str, into: Path, identity_file: Path | None = None) -> Run:
         """Download a run, decrypt it and verify it, and before it whatever it builds on.
 
-        The result looks like a local run.
+        The result looks like the local run did, so what was encrypted there still is.
         """
+        keyring.use(identity_file)
         if (into / run_id).exists():
             raise RemoteError(f"{into / run_id} already exists")
         manifests = {run_id: self._read_manifest(run_id)}
@@ -431,11 +452,7 @@ class RemoteStore:
         final = into / run_id
         identities = None
         if data.get("encryption"):
-            enc = self.remote.encryption
-            identity_file = identity_file or (enc.identity_file if enc else None)
-            if not identity_file:
-                raise CryptoError("this backup is encrypted; give the secret key with --identity")
-            identities = load_identities(identity_file)
+            identities = _keys(identity_file)
         into.mkdir(mode=0o700, parents=True, exist_ok=True)
         need = sum(int(f["size"]) for f in data["files"]) + 2 * max(
             int(f["size"]) for f in data["files"]
@@ -448,7 +465,7 @@ class RemoteStore:
         try:
             for entry in data["files"]:
                 plain = partial / entry["plain"]
-                if identities:
+                if identities and entry["name"] != entry["plain"]:
                     sealed = partial / f"{entry['plain']}.sealed"
                     self._download(run_id, entry, sealed)
                     decrypt_file(sealed, plain, identities)
@@ -543,9 +560,9 @@ class LogStore:
         self.store = RemoteStore(cfg)
         self.folder = folder
         self.start = self.store._key(self.root, folder.name) + "/"
-        enc = self.store.remote.encryption
+        enc = self.store.encryption
         self.recipients = parse_recipients(enc.all_recipients()) if enc else None
-        self.suffix = ".age" if enc else ""
+        self.keep_sealed = False  # what comes back stays encrypted, as the backup it belongs to
         for path in folder.glob(f"{self._TEMP}*"):  # of a process that was killed
             shutil.rmtree(path, ignore_errors=True)
         self.refresh()
@@ -555,7 +572,7 @@ class LogStore:
         self.known = {
             name: (item["Key"], item["Size"])
             for item in self.store._objects(f"{self.root}/{self.folder.name}/")
-            if self._is_ours(name := item["Key"].removeprefix(self.start).removesuffix(".age"))
+            if self._is_ours(name := item["Key"].removeprefix(self.start).removesuffix(SUFFIX))
         }
         self._backups(self.store.list(all_sources=True).runs)
         self.refreshed_at = utcnow()
@@ -579,11 +596,11 @@ class LogStore:
                 shutil.copyfile(path, upload)  # it may move, or grow, while it is copied
             except FileNotFoundError:
                 return None
-            if self.recipients:
-                sealed = temp / f"{path.name}.age"
+            if self.recipients and not is_sealed(path):
+                sealed = temp / f"{path.name}{SUFFIX}"
                 encrypt_file(upload, sealed, self.recipients)
                 upload = sealed
-            key = f"{self.start}{name}{self.suffix}"
+            key = f"{self.start}{name}{SUFFIX if is_sealed(upload) else ''}"
             self.store._put(upload, key, storage_class=whole)
             self.known[name] = (key, upload.stat().st_size)
         finally:
@@ -602,15 +619,19 @@ class LogStore:
         del self.known[name]
 
     def _identities(self, identity_file: Path | None) -> list | None:
-        if not any(key.endswith(".age") for key, _ in self.known.values()):
+        if not any(is_sealed(key) for key, _ in self.known.values()):
             return None
-        enc = self.store.remote.encryption
-        identity_file = identity_file or (enc.identity_file if enc else None)
-        if not identity_file:
-            raise CryptoError(
-                f"this {self.title} is encrypted; give the secret key with --identity"
-            )
-        return load_identities(identity_file)
+        keyring.use(identity_file)
+        return _keys(identity_file)
+
+    def _here(self, name: str) -> Path | None:
+        """Where a file is in this folder, encrypted or not."""
+        path = self.folder / name
+        places = (path, path.with_name(f"{path.name}{SUFFIX}"))
+        return next((place for place in places if place.exists()), None)
+
+    def _stays_sealed(self, name: str) -> bool:
+        return self.keep_sealed and is_sealed(self.known[name][0])
 
     def _room_for(self, names: Iterable[str]) -> None:
         need = sum(self.known[name][1] for name in names)
@@ -621,6 +642,8 @@ class LogStore:
     def _fetch_one(self, name: str, identities: list | None) -> None:
         key, size = self.known[name]
         final = self.folder / name
+        if stays := self._stays_sealed(name):
+            final = final.with_name(f"{final.name}{SUFFIX}")
         final.parent.mkdir(mode=0o700, exist_ok=True)
         temp = final.with_name(f".tmp-{final.name}")
         what = f"download of {name} failed"
@@ -635,8 +658,8 @@ class LogStore:
         try:
             if self.store._call(what, read) != size:
                 raise RemoteError(f"{what}: it is not complete")
-            if key.endswith(".age"):
-                sealed = temp.with_name(f"{temp.name}.age")
+            if is_sealed(key) and not stays:
+                sealed = temp.with_name(f"{temp.name}{SUFFIX}")
                 temp.rename(sealed)
                 decrypt_file(sealed, temp, identities)
                 sealed.unlink()
@@ -644,7 +667,7 @@ class LogStore:
             self._check(name, final)
         finally:
             temp.unlink(missing_ok=True)
-            temp.with_name(f"{temp.name}.age").unlink(missing_ok=True)
+            temp.with_name(f"{temp.name}{SUFFIX}").unlink(missing_ok=True)
 
 
 class WalStore(LogStore):
@@ -689,9 +712,10 @@ class WalStore(LogStore):
         floor = self.floor // archive.size if self.floor is not None else 0
         for key, path in sorted(archive.files.items(), key=lambda item: item[0][1:]):
             # WAL that no off-site backup needs would only be deleted there again.
-            if path.name not in self.known and archive.number(key) >= floor:
-                sent = self._push(path.name, path)
-                self._forget_partial(f"{path.name}.partial")
+            name = plain_name(path.name)
+            if name not in self.known and archive.number(key) >= floor:
+                sent = self._push(name, path)
+                self._forget_partial(f"{name}.partial")
                 return sent
         growing = [p for p in archive.partials.values() if p.parent.name == INCOMING]
         for path in growing[-1:]:
@@ -720,7 +744,7 @@ class WalStore(LogStore):
         self._room_for(self.known)
         count, size = 0, 0
         for name in sorted(self.known):
-            if (self.folder / name).exists():
+            if self._here(name):
                 continue
             if "history" not in name:
                 size = size or self._segment_size(name, identities)
@@ -736,13 +760,18 @@ class WalStore(LogStore):
         self._fetch_one(name, identities)
         return Archive(self.folder).size
 
+    def _stays_sealed(self, name: str) -> bool:
+        return "history" not in name and super()._stays_sealed(name)
+
     def _check(self, name: str, path: Path) -> None:
         if name.endswith(".gz") and "history" not in name:
             try:
-                check_segment(path, self.folder.name)
+                length = check_segment(path, self.folder.name)
             except WalError as exc:
                 path.unlink()
                 raise RemoteError(f"off-site WAL {exc}") from exc
+            if is_sealed(path):
+                add_facts(path.parent, path.name, sha256=sha256_file(path), length=length)
 
     # -- clean-up
 
@@ -790,7 +819,7 @@ class BinlogStore(LogStore):
             self.refresh()
         for series in all_series(self.folder):
             for piece in series.pieces:
-                name = f"{series.name}/{piece.path.name}"
+                name = f"{series.name}/{plain_name(piece.path.name)}"
                 if not piece.packed or name in self.known:
                     continue
                 if self.floor is None or self._place(name) >= self.floor:
@@ -806,12 +835,12 @@ class BinlogStore(LogStore):
         first = f"/{piece_name(mark.position.file, FIRST)}"
         # The same file name comes back when a log begins anew, so there may be several.
         for name in sorted((n for n in self.known if n.endswith(first)), reverse=True):
-            if not (self.folder / name).exists():
+            if not self._here(name):
                 self._fetch_one(name, identities)
             series = Series((self.folder / name).parent)
             if series.created(number) == mark.created:
                 break
-            (self.folder / name).unlink()
+            self._here(name).unlink()
         else:
             raise RemoteError(f"{mark.position.file} of this server is not off-site")
         wanted = [
@@ -819,7 +848,7 @@ class BinlogStore(LogStore):
             for name in sorted(self.known)
             if name.startswith(f"{series.name}/")
             and self._place(name)[1] >= number
-            and not (self.folder / name).exists()
+            and not self._here(name)
         ]
         self._room_for(wanted)
         for name in wanted:
@@ -832,6 +861,8 @@ class BinlogStore(LogStore):
         except BinlogError as exc:
             path.unlink()
             raise RemoteError(f"off-site binary log {exc}") from exc
+        if is_sealed(path):
+            add_facts(path.parent, path.name, sha256=sha256_file(path), **Piece.of(path).look())
 
     # -- clean-up
 
@@ -852,6 +883,7 @@ def fetch_wal(cfg: Config, run: Run, identity_file: Path | None = None) -> tuple
     folder = archive_folder(run.path.parent, end.system_id)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     store = WalStore(cfg, folder)
+    store.keep_sealed = bool(sealed_files(run))
     if not store.known:
         raise RemoteError(f"there is no WAL of this cluster in {store.store.describe()}")
     return store.fetch(end, identity_file), folder
@@ -865,6 +897,7 @@ def fetch_binlog(cfg: Config, run: Run, identity_file: Path | None = None) -> tu
     folder = binlog_folder(run.path.parent, mark.server)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     store = BinlogStore(cfg, folder)
+    store.keep_sealed = bool(sealed_files(run))
     if not store.known:
         raise RemoteError(f"there is no binary log of this server in {store.store.describe()}")
     return store.fetch(mark, identity_file), folder

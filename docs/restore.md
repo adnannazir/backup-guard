@@ -116,10 +116,11 @@ If `list --remote` is empty because the server's address in `source` differs fro
 
 ## Without backup-guard
 
-The files are in standard formats.
+The files are in standard formats. Decrypt [encrypted ones](encryption.md) first, with the `age` program or
+`backup-guard decrypt`.
 
 ```bash
-age --decrypt -i secret.key -o shop.dump shop.dump.age      # off-site copies only
+age --decrypt -i secret.key -o shop.dump shop.dump.age      # if the name ends with .age
 createdb shop_restored
 pg_restore -d shop_restored --jobs 4 shop.dump
 ```

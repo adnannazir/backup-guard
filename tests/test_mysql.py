@@ -234,6 +234,7 @@ def test_events_do_not_run_in_copies(tmp_path, source, scratch, shop, names):
 
 
 @pytest.mark.parametrize("level", [0, 1, 9])
+@pytest.mark.usefixtures("plain_files")
 def test_compression_levels(tmp_path, source, scratch, shop, level):
     cfg = make_config(tmp_path, source, scratch, shop, backup={"compress": level})
     run = good_backup(cfg)
@@ -241,6 +242,7 @@ def test_compression_levels(tmp_path, source, scratch, shop, level):
     proven(cfg, run)
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_restore_by_hand(tmp_path, source, scratch, shop, names):
     """The files are plain SQL: gunzip and the client are enough."""
     run = good_backup(make_config(tmp_path, source, scratch, shop))
@@ -354,6 +356,7 @@ def test_files_are_private(tmp_path, source, scratch, shop):
     assert {stat.S_IMODE(p.stat().st_mode) for p in run.path.iterdir()} == {0o600}
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_commands_inside_a_dump_are_not_carried_out(tmp_path, source, scratch, shop):
     r"""The client knows \! to start a program. A dump that was tampered with must not use it."""
     cfg = make_config(tmp_path, source, scratch, shop)
@@ -388,6 +391,7 @@ def test_restore_test_catches_what_is_missing(tmp_path, source, scratch, shop):
     assert not found["impossible"]["ok"] and "nowhere" in found["broken"]["detail"]
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_damaged_files_are_detected(tmp_path, source, scratch, shop):
     cfg = make_config(tmp_path, source, scratch, shop)
     run = good_backup(cfg)
@@ -409,6 +413,7 @@ def test_damaged_files_are_detected(tmp_path, source, scratch, shop):
     assert not run_restore_test(cfg, run)["ok"]
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_missing_database_fails_the_run_but_not_the_others(tmp_path, source, scratch, shop):
     cfg = make_config(tmp_path, source, scratch, "does_not_exist", more=[shop])
     assert "Unknown database" in failed_backup(cfg)
@@ -517,6 +522,7 @@ def test_account_dropped_while_they_are_read(source, names, monkeypatch, moment)
 
 
 @pytest.mark.parametrize("passwords", [True, False])
+@pytest.mark.usefixtures("plain_files")
 def test_accounts_can_be_restored(tmp_path, source, scratch, shop, names, passwords):
     user, role = names("clerk"), names("staff")
     password = mysql_servers.USER_PASSWORD

@@ -52,6 +52,7 @@ def run_tool(
     stdout=None,
     timeout: float | None = None,
     expected: str | None = None,
+    stdin=None,
 ) -> str:
     """Run a client tool. Returns stdout text when not redirected.
 
@@ -65,7 +66,7 @@ def run_tool(
         proc = subprocess.run(
             cmd,
             env=endpoint.env(),
-            stdin=subprocess.DEVNULL,
+            stdin=stdin if stdin is not None else subprocess.DEVNULL,
             stdout=stdout if stdout is not None else subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,

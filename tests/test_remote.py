@@ -86,6 +86,7 @@ def now() -> datetime:
 
 
 @needs_s3
+@pytest.mark.usefixtures("plain_files")
 def test_encrypted_round_trip(storage, tmp_path, remote, keys):
     public, secret = keys
     cfg = config(storage, {**remote, "encryption": {"recipients": [public]}})
@@ -176,6 +177,7 @@ def test_a_damaged_local_file_is_not_copied(storage, remote, keys):
 
 
 @needs_s3
+@pytest.mark.usefixtures("plain_files")
 def test_damage_off_site_is_noticed(storage, tmp_path, remote):
     cfg = config(storage, remote)
     run = make_run(storage, now())
@@ -316,6 +318,7 @@ def test_disaster_recovery_from_the_bucket(tmp_path, source, scratch, shop, remo
 
 @needs_s3
 @pytest.mark.integration
+@pytest.mark.usefixtures("plain_files")
 def test_remote_restore_test_needs_the_secret_key(tmp_path, source, scratch, shop, remote, keys):
     cfg = make_config(
         tmp_path, source, scratch, remote={**remote, "encryption": {"recipients": [keys[0]]}}

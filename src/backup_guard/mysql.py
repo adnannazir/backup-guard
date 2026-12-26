@@ -21,6 +21,7 @@ from . import mysqltools
 from .binlog import BinlogError, Mark, Position
 from .binlog_stream import created, look_at, mark_here
 from .config import Config, SourceConfig
+from .crypto import open_file, open_unpacked
 from .durations import human_duration, parse_duration
 from .engine import DatabaseExists, Engine, Finding, Loaded, Row
 from .manifest import iso
@@ -202,12 +203,8 @@ def _covers(pattern: str, database: str) -> bool:
 
 @contextmanager
 def _open_dump(path: Path) -> Iterator[IO[bytes]]:
-    if path.suffix == ".gz":
-        with gzip.open(path, "rb") as fh:
-            yield io.BufferedReader(fh, 1024 * 1024)
-    else:
-        with path.open("rb", buffering=1024 * 1024) as fh:
-            yield fh
+    with open_unpacked(path) as fh:
+        yield io.BufferedReader(fh, 1024 * 1024)
 
 
 @contextmanager
@@ -738,7 +735,8 @@ class MySQL(Engine):
         return None if b"-- Dump completed" in last else "is not complete"
 
     def globals_problem(self, path: Path) -> str | None:
-        return None if path.read_bytes().rstrip().endswith(ACCOUNTS_END) else "is not complete"
+        with open_file(path) as fh:
+            return None if fh.read().rstrip().endswith(ACCOUNTS_END) else "is not complete"
 
     # -- restoring
 

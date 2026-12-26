@@ -40,7 +40,7 @@ docker run --rm --network "$net" -v "$PWD:/src:ro" -w /tmp --user 0 --entrypoint
   -e PYTHONPATH=/src/src -e PYTHONDONTWRITEBYTECODE=1 \
   -e BACKUP_GUARD_TEST_ORACLE_SOURCE="host=source service=$service user=system password=$password" \
   -e BACKUP_GUARD_TEST_ORACLE_SCRATCH="host=scratch service=$service user=system password=$password" \
-  -e BACKUP_GUARD_TEST_S3_ENDPOINT=http://s3:8333 \
+  -e BACKUP_GUARD_TEST_ENCRYPTED -e BACKUP_GUARD_TEST_S3_ENDPOINT=http://s3:8333 \
   -e BACKUP_GUARD_TEST_S3_KEY=demo-access-key -e BACKUP_GUARD_TEST_S3_SECRET=demo-secret-key \
   backup-guard-test:oracle -c '
     /opt/backup-guard/bin/pip install -q --disable-pip-version-check --root-user-action=ignore \

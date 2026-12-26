@@ -63,7 +63,7 @@ docker run --rm --network "$net" --volumes-from "$net-source:ro" \
   -e HOME=/tmp -e PYTHONPATH=/src/src -e PYTHONDONTWRITEBYTECODE=1 \
   -e BACKUP_GUARD_TEST_MYSQL_SOURCE="host=source user=root password=$password" \
   -e BACKUP_GUARD_TEST_MYSQL_SCRATCH="host=scratch user=root password=$password" \
-  -e BACKUP_GUARD_TEST_S3_ENDPOINT=http://s3:8333 \
+  -e BACKUP_GUARD_TEST_ENCRYPTED -e BACKUP_GUARD_TEST_S3_ENDPOINT=http://s3:8333 \
   -e BACKUP_GUARD_TEST_S3_KEY=demo-access-key -e BACKUP_GUARD_TEST_S3_SECRET=demo-secret-key \
   "$tag" -c '
     export PATH="$PATH:/tools"

@@ -7,9 +7,11 @@ import os
 from .backup import BackupError, check_free_space, prepare_storage
 from .config import Config, ConfigError
 from .crypto import CryptoError, is_exposed, load_identities, parse_recipients
+from .cycle import not_encrypted
 from .engine import Finding, engine_for
 from .remote import RemoteError, RemoteStore
 from .restore_test import RestoreTestError, scratch_server
+from .sealed import sealer_for
 from .secrets import mask
 
 
@@ -33,6 +35,37 @@ def _storage(cfg: Config) -> list[Finding]:
     found: list[Finding] = [(True, f"storage {storage} writable, {free:.1f} GB free")]
     if storage.stat().st_mode & 0o077:
         found.append((False, f"other users can look into {storage}; run: chmod 700 {storage}"))
+    return found
+
+
+def _encryption(cfg: Config) -> list[Finding]:
+    enc = cfg.backup.encryption
+    if not enc:
+        return []
+    try:
+        sealer = sealer_for(cfg)
+    except (CryptoError, ConfigError) as exc:
+        return [(False, f"encryption: {exc}")]
+    count = len(set(sealer.names))
+    found: list[Finding] = [(True, f"local backups are encrypted for {count} key(s)")]
+    if count == 1:
+        text = "only one secret key opens the backups, and without it nobody can read them"
+        found.append((True, f"{text} (consider a second one, kept elsewhere)"))
+    if path := enc.identity_file:
+        try:
+            load_identities(path)
+            found.append((True, f"the secret key in {path} opens them"))
+            if is_exposed(path):
+                found.append((False, f"other users can read the secret key {path}"))
+            if path.resolve().is_relative_to(cfg.backup.storage.resolve()):
+                found.append((False, f"the secret key {path} is kept with the backups it protects"))
+        except CryptoError as exc:
+            found.append((False, f"encryption: {exc}"))
+    else:
+        found.append((True, "no secret key here, so the contents of backups are never tested"))
+    if left := not_encrypted(cfg):
+        listed = ", ".join(left[:3]) + (" ..." if len(left) > 3 else "")
+        found.append((False, f"not encrypted yet: {listed}; run: backup-guard encrypt"))
     return found
 
 
@@ -88,20 +121,23 @@ def _remote(cfg: Config) -> list[Finding]:
         found.append((True, f"off-site storage {store.describe()}: {count} backup(s)"))
     except RemoteError as exc:
         found.append((False, f"off-site storage: {exc}"))
-    enc = cfg.remote.encryption
+    enc = cfg.offsite_encryption
     if not enc:
         found.append((True, "off-site copies are NOT encrypted (consider remote.encryption)"))
         return found
     try:
         keys = parse_recipients(enc.all_recipients())
         found.append((True, f"off-site copies are encrypted for {len(keys)} key(s)"))
-        if enc.identity_file:
+        if enc is cfg.backup.encryption:  # it was looked at before
+            pass
+        elif enc.identity_file:
             load_identities(enc.identity_file)
             if is_exposed(enc.identity_file):
                 found.append((False, f"other users can read the secret key {enc.identity_file}"))
     except (CryptoError, ConfigError) as exc:
         found.append((False, f"encryption: {exc}"))
-    if cfg.remote.restore_test_every and not enc.identity_file:
+    local = cfg.backup.encryption
+    if cfg.remote.restore_test_every and not (enc.identity_file or (local and local.identity_file)):
         found.append((False, "remote.restore_test_every needs remote.encryption.identity_file"))
     return found
 
@@ -112,6 +148,7 @@ def examine(cfg: Config) -> list[Finding]:
         ("tools", _tools),
         ("source", _source),
         ("storage", _storage),
+        ("encryption", _encryption),
         ("scratch server", _scratch),
         ("off-site", _remote),
     ):

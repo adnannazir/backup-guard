@@ -27,6 +27,7 @@ from .manifest import (
     find_run,
     from_iso,
     is_good,
+    is_intact,
     iso,
     list_runs,
     load_state,
@@ -44,6 +45,7 @@ from .remote import remove_leftovers as remove_old_uploads
 from .report import write_report
 from .restore_test import RestoreTestError, run_restore_test, save_result
 from .retention import apply_prune, empty_trash, plan_prune
+from .sealed import leftovers, need_key_for, prepare, seal_run, sealer_for, unsealed
 from .secrets import mask
 from .status import (
     Health,
@@ -65,7 +67,9 @@ from .wal import (
     check_archive,
     prune_archive,
     receiver_state,
+    seal_archive,
 )
+from .wal import unsealed as unsealed_wal
 
 log = logging.getLogger(__name__)
 
@@ -158,6 +162,8 @@ def _test_details(result: dict) -> list[str]:
 
 
 def _test_run(cfg: Config, run: Run) -> dict:
+    prepare(cfg)
+    need_key_for(run)  # its error says that nothing could be tested, not that something failed
     return run_physical_test(cfg, run) if run.type == "physical" else run_restore_test(cfg, run)
 
 
@@ -211,6 +217,8 @@ def do_recovery_test(cfg: Config, run_id: str | None = None, kind: str | None = 
         else (run_binlog_recovery_test, binlog.MOMENT_TEST)
     )
     try:
+        prepare(cfg)
+        need_key_for(run)
         result = test(cfg, run)
         save_state(cfg.backup.storage, cfg.source.key, state, result)
     except (RestoreTestError, ToolError, ArchiveError, WalError, BinlogError) as exc:
@@ -226,6 +234,62 @@ def do_recovery_test(cfg: Config, run_id: str | None = None, kind: str | None = 
         else f"recovery test from backup {run.run_id} failed"
     )
     return Event("restore_test", result["ok"], title, _test_details(result), run_id=run.run_id)
+
+
+# ----------------------------------------------------------------------------- encryption
+
+
+def do_encrypt(
+    cfg: Config, run_id: str | None = None, dry_run: bool = False
+) -> tuple[list[str], list[str]]:
+    """Encrypt what was saved before backup.encryption was set. Returns (what was done, problems).
+
+    The WAL or binary log is included, unless one backup is asked for.
+    """
+    sealer = sealer_for(cfg)
+    done, problems = [], []
+    for run in _own_runs(cfg):
+        files, left = unsealed(run), leftovers(run)
+        if (run_id and run.run_id != run_id) or not (files or left):
+            continue
+        if not is_intact(run):
+            problems.append(f"{run.run_id}: it is not good, so it was left as it is")
+            continue
+        try:
+            if not dry_run:
+                seal_run(run, sealer)
+            count = len(files) + len(left)
+            size = sum(int(f.get("size", 0)) for f in files)
+            done.append(f"{run.run_id}: {count} file(s), {human_size(size)}")
+        except (CryptoError, OSError) as exc:
+            problems.append(f"{run.run_id}: {mask(str(exc))}")
+    if run_id:
+        return done, problems
+    for folder, work, count in _logs(cfg):
+        try:
+            if number := count(folder) if dry_run else work(folder, sealer):
+                done.append(f"{folder.parent.name}: {number} file(s)")
+        except (CryptoError, WalError, BinlogError, OSError) as exc:
+            problems.append(f"{folder.parent.name}: {mask(str(exc))}")
+    return done, problems
+
+
+def _logs(cfg: Config) -> list[tuple[Path, Callable, Callable]]:
+    """The WAL or binary log of this server: (folder, what encrypts it, what counts the rest)."""
+    storage, key = cfg.backup.storage, cfg.source.key
+    if cfg.binlog:
+        name = (binlog.receiver_state(storage, key) or {}).get("server")
+        found = (binlog.archive_folder(storage, str(name)), binlog.seal_archive, binlog.unsealed)
+    else:
+        name = (receiver_state(storage, key) or {}).get("system_identifier")
+        found = (archive_folder(storage, str(name)), seal_archive, unsealed_wal)
+    return [found] if name and found[0].is_dir() else []
+
+
+def not_encrypted(cfg: Config) -> list[str]:
+    """What `do_encrypt` would still have to do."""
+    names = [r.run_id for r in _own_runs(cfg) if unsealed(r) or leftovers(r)]
+    return names + [f.parent.name for f, _, count in _logs(cfg) if count(f)]
 
 
 # ----------------------------------------------------------------------------- off-site

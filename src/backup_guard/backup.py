@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import Config
+from .config import Config, ConfigError
+from .crypto import CryptoError
 from .durations import human_size
 from .engine import engine_for
 from .manifest import (
@@ -26,6 +27,7 @@ from .manifest import (
     sha256_file,
     utcnow,
 )
+from .sealed import forget_plain, sealer_for, settle, work_folder
 from .secrets import mask
 from .tools import ToolError
 
@@ -64,11 +66,28 @@ def prepare_storage(cfg: Config) -> None:
     cfg.backup.storage.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
+def _room_like(previous: Run | None, twice: bool) -> float:
+    """What a backup like this one takes, also while its largest file is there `twice`."""
+    if previous is None:
+        return 0
+    sizes = [int(f.get("size", 0)) for f in previous.files]
+    return (sum(sizes) + max(sizes, default=0) * twice) * 1.1
+
+
 def start_run(cfg: Config, kind: str, details: dict) -> Run:
     """Create the .partial folder of a new run. The caller holds the storage lock."""
     storage = cfg.backup.storage
+    try:
+        sealer = sealer_for(cfg)
+    except (CryptoError, ConfigError) as exc:
+        raise BackupError(f"encryption: {exc}") from exc
+    if sealer:
+        for run in list_runs(storage, include_partial=True):
+            if run.status == "partial":
+                forget_plain(run)
     previous = find_run(list_runs(storage, source_key=cfg.source.key), None, kind)
-    if previous and shutil.disk_usage(storage).free < previous.size_bytes * 1.1:
+    need = _room_like(previous, sealer is not None and sealer.work_dir is None)
+    if previous and shutil.disk_usage(storage).free < need:
         log.warning(
             "the last %s backup took %s and less than that is free",
             kind,
@@ -97,13 +116,20 @@ def start_run(cfg: Config, kind: str, details: dict) -> Run:
             "files": [],
             "errors": [],
         },
+        sealer=sealer,
     )
-    run.save()
+    try:
+        run.work = work_folder(sealer, run_id)
+        run.save()
+    except BaseException:
+        abandon_run(run)
+        raise
     return run
 
 
 def finish_run(run: Run) -> None:
     """Record the result and give the folder its final name, all of it safely on disk."""
+    _leave_workplace(run)
     finished = utcnow()
     run.data["finished_at"] = iso(finished)
     run.data["duration_s"] = round((finished - run.started_at).total_seconds(), 1)
@@ -123,8 +149,15 @@ def finish_run(run: Run) -> None:
     )
 
 
+def _leave_workplace(run: Run) -> None:
+    if run.work:
+        shutil.rmtree(run.work, ignore_errors=True)
+        run.work = None
+
+
 def abandon_run(run: Run) -> None:
     """Remove the files of a run that crashed, so they don't fill the disk."""
+    _leave_workplace(run)
     if run.path.name.endswith(PARTIAL_SUFFIX):
         shutil.rmtree(run.path, ignore_errors=True)
 
@@ -132,17 +165,21 @@ def abandon_run(run: Run) -> None:
 def record_file(
     run: Run, path: Path, kind: str, database: str | None, seconds: float, **extra
 ) -> None:
+    """Take a file that a program has finished into the run, and encrypt it if configured."""
     path.chmod(0o600)
-    fsync_path(path)
+    secret = run.sealer and kind != "backup_manifest"
+    if not secret:
+        fsync_path(path)
     entry = {
         "name": path.name,
         "kind": kind,
         "database": database,
         "size": path.stat().st_size,
-        "sha256": sha256_file(path),
+        "sha256": None if secret else sha256_file(path),
         "duration_s": round(seconds, 1),
     }
     entry.update(extra)
+    settle(run, path, entry)
     run.data["files"].append(entry)
     run.save()
 
@@ -184,15 +221,23 @@ def run_backup(cfg: Config) -> Run:
     log.info("backup %s: %d database(s) from %s", run.run_id, len(databases), source.describe())
     try:
         if cfg.backup.include_globals:
-            out = run.path / "globals.sql"
-            _write(run, out, "globals", None, lambda path: engine.dump_globals(source, path, cfg))
+            out = run.workplace / "globals.sql"
+            _write(
+                run,
+                out,
+                "globals",
+                None,
+                lambda path: engine.dump_globals(source, path, cfg),
+                lambda path, info: engine.globals_problem(path),
+            )
         for db, filename in dump_filenames(databases, engine.dump_suffix(cfg)).items():
             _write(
                 run,
-                run.path / filename,
+                run.workplace / filename,
                 "dump",
                 db,
                 lambda path, db=db: engine.dump_database(source, db, path, cfg),
+                engine.dump_problem,
             )
         finish_run(run)
     except BaseException:
@@ -207,12 +252,16 @@ def _write(
     kind: str,
     database: str | None,
     dump: Callable[[Path], dict[str, Any] | None],
+    look: Callable[[Path, dict[str, Any]], str | None],
 ) -> None:
     """Make one file of the run. What goes wrong is written down, and the others still get made."""
     name = database or kind
     t0 = time.monotonic()
     try:
         info = dump(out) or {}
+        # Without the secret key, this is the last moment to find out what is in it.
+        if run.sealer and not run.sealer.readable and (problem := look(out, info)):
+            raise ToolError(problem)
         record_file(run, out, kind, database, time.monotonic() - t0, **info)
         log.info("  %s: %s", name, out.name)
     except Exception as exc:  # ToolError, errors of the database driver, disk full

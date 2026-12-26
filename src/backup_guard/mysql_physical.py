@@ -52,8 +52,9 @@ from .backup import (
 from .binlog import BinlogError, Mark, Position
 from .binlog_stream import created, look_at
 from .config import Config
+from .crypto import is_sealed, open_file
 from .durations import human_size, parse_duration
-from .manifest import Run, iso
+from .manifest import Run, iso, sha256_file
 from .mysql import _TABLE_TYPES, _grants, explain, mysql_errors, rights_everywhere
 from .mysql_moment import user_databases
 from .mysql_server import (
@@ -235,7 +236,7 @@ def read_copy(
     path = run.path / entry["name"]
     files = size = 0
     try:
-        with path.open("rb") as fh:
+        with open_file(path) as fh:
             hashed = _Hashed(fh)
             source = io.BufferedReader(hashed, _CHUNK)
             packed = source.peek(2)[:2] == b"\x1f\x8b"
@@ -258,7 +259,8 @@ def read_copy(
                 pass
     except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:
         raise ArchiveError(f"{path.name}: damaged archive: {exc}") from exc
-    if hashed.digest.hexdigest() != entry.get("sha256"):
+    expected = entry.get("plain") if is_sealed(path) else entry
+    if hashed.digest.hexdigest() != (expected or {}).get("sha256"):
         raise ArchiveError(f"{path.name}: checksum does not match (file changed or corrupted)")
     expected = (run.data.get("cluster_files"), run.data.get("cluster_bytes"))
     if (files, size) != expected:
@@ -803,10 +805,13 @@ def _fill(
             log.info("  the server is copied, packing it")
         with source.connect() as conn:  # a new one, because that took a while
             at = _now(conn)
-        out = run.path / ("data.tar.gz" if level else "data.tar")
+        out = run.workplace / ("data.tar.gz" if level else "data.tar")
         # Packed before it is started: a newer version than the server's would change the files.
         files, size = pack(data, out, level)
         run.data["cluster_files"], run.data["cluster_bytes"] = files, size
+        if run.sealer and not run.sealer.readable:  # the last moment to look into it
+            entry = {"name": out.name, "kind": "data", "sha256": sha256_file(out)}
+            read_copy(Run(path=out.parent, data={**run.data, "files": [entry]}))
         record_file(run, out, "data", None, time.monotonic() - began)
         databases, told = _look(cfg, ours, settings, data, root)
         run.data["databases"] = databases

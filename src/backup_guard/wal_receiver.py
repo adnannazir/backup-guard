@@ -25,7 +25,7 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 
 from .backup import BackupError, prepare_storage
-from .config import Config
+from .config import Config, ConfigError
 from .crypto import CryptoError
 from .durations import parse_duration
 from .manifest import iso, utcnow
@@ -38,6 +38,7 @@ from .pgtools import (
 )
 from .receiver import MEASURE_EVERY, Receiver, receiver_lock
 from .remote import RemoteError, WalStore
+from .sealed import Sealer, sealer_for
 from .secrets import mask
 from .tools import ToolError, find_tool
 from .wal import INCOMING, RECEIVER_STATE, WalError, archive_folder, parse_lsn, seal, set_aside
@@ -57,7 +58,7 @@ _NO_WAY_ON = (
 class WalReceiver(Receiver):
     title = "WAL"
     state_name = RECEIVER_STATE
-    expected = (WalError, ToolError, BackupError, psycopg.Error, OSError)
+    expected = (WalError, ToolError, BackupError, ConfigError, psycopg.Error, OSError)
 
     def __init__(self, cfg: Config) -> None:
         if cfg.wal is None:
@@ -70,6 +71,7 @@ class WalReceiver(Receiver):
         self._pending: tuple[datetime, datetime, int] | None = None
         self._offsite: WalStore | None = None
         self._offsite_next = 0.0
+        self.sealer: Sealer | None = None
 
     # -- one connection
 
@@ -84,7 +86,10 @@ class WalReceiver(Receiver):
         system_id, timeline = identify_system(self.source)
         folder = archive_folder(self.storage, system_id)
         (folder / INCOMING).mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.sealer = sealer_for(self.cfg)
         with receiver_lock(folder) as name:
+            for path in folder.glob(".tmp-*"):  # of a process that was killed
+                path.unlink(missing_ok=True)
             self.app_name = f"backup-guard wal {name}"
             self.state.update(system_identifier=system_id, timeline=timeline)
             with self.source.connect() as conn:
@@ -138,7 +143,7 @@ class WalReceiver(Receiver):
     def _begin_again(self, conn: psycopg.Connection, folder: Path, why: str) -> None:
         """Nothing can be added to the end of the archive. Start at the server's position."""
         log.error("WAL: cannot go on after the last file, starting anew: %s", why)
-        set_aside(folder)
+        set_aside(folder, self.sealer)
         deadline = time.monotonic() + 30
         while (row := self._slot(conn)) and row[1] and time.monotonic() < deadline:
             time.sleep(0.2)
@@ -200,7 +205,7 @@ class WalReceiver(Receiver):
     # -- while it runs
 
     def _tidy(self, folder: Path) -> None:
-        _, problems = seal(folder)
+        _, problems = seal(folder, self.sealer)
         if problems:
             self._save(damaged=problems[-1])
 

@@ -128,10 +128,18 @@ class Run:
     path: Path
     data: dict[str, Any] = field(default_factory=dict)
     broken: str | None = None  # why a backup that this one builds on cannot be used
+    # While it is being made: what encrypts its files, and where they are until then.
+    sealer: Any = field(default=None, repr=False, compare=False)
+    work: Path | None = field(default=None, repr=False, compare=False)
 
     @property
     def run_id(self) -> str:
         return self.path.name.removesuffix(PARTIAL_SUFFIX)
+
+    @property
+    def workplace(self) -> Path:
+        """Where the database programs write the files of a run that is being made."""
+        return self.work or self.path
 
     @property
     def type(self) -> str:

@@ -11,7 +11,8 @@ received and the [recovery test](point-in-time.md#how-it-is-checked) is due, tha
    cluster, or [MySQL or MariaDB](mysql.md#copies-of-the-whole-server) its whole server. Those copies
    are started once before the run counts as good.
 2. **Verify.** Files are forced to disk, hashed and read back. The folder gets its final name only
-   when everything is written, so half a backup never looks like a whole one.
+   when everything is written, so half a backup never looks like a whole one. With
+   [encryption](encryption.md), each file is encrypted as soon as it is made, and is read back through that.
 3. **Look at older backups again.** Any that were not checked for a week are read again, to find
    damaged disks before you need the backup.
 4. **Restore-test** the new backup when a test is due, or when the last one failed.
@@ -40,6 +41,9 @@ received and the [recovery test](point-in-time.md#how-it-is-checked) is due, tha
       binlog.000012.000000000004.gz
   state/                       latest restore test and off-site copy, per server
 ```
+
+With [`backup.encryption`](encryption.md), `.age` is added to the names of all files with data in them.
+`manifest.json`, `state/` and `backup_manifest` stay readable.
 
 Off-site, each run is a folder with the same files (ending in `.age` when encrypted), the full
 manifest as `run-manifest.json`, and a small `manifest.json` that is uploaded last. A folder

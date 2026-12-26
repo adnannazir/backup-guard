@@ -13,12 +13,14 @@ this repository, not in a public issue.
   through a nameless temporary file, so `ps` does not show them. For Oracle, no program is started. Those programs do not get the
   SMTP, Slack or S3 secrets.
 - They are masked in logs, alerts, manifests and error messages.
-- Off-site copies are encrypted for public keys. The secret key is only needed to read them.
+- Off-site copies, and with [`backup.encryption`](docs/encryption.md) the local backups too, are encrypted for
+  public keys. The secret key is only needed to read them.
 
 ## Files
 
-- Backups hold everything in your databases. Folders are created as `0700`, files as `0600`. Local
-  copies are not encrypted: use an encrypted disk if someone could take it.
+- Backups hold everything in your databases. Folders are created as `0700`, files as `0600`. Set
+  [`backup.encryption`](docs/encryption.md), or use an encrypted disk, if someone could take the disk or copy the
+  folder. The page also says what stays readable all the same.
 - For Oracle, each export exists for a short time as a file on the database server, where everyone
   who may read the directory object can read it. It is deleted afterwards, also when a backup fails.
 - WAL and binary logs hold every change to every row, and password hashes of accounts. They are

@@ -29,6 +29,7 @@ from .binlog import (
     ROTATE,
     STOP,
     BinlogError,
+    Piece,
     Position,
     Series,
     all_series,
@@ -41,8 +42,8 @@ from .binlog import (
 )
 from .binlog_sql import changes_rows
 from .binlog_stream import ServerLog, created, look_at, open_stream, server_position
-from .config import Config
-from .crypto import CryptoError
+from .config import Config, ConfigError
+from .crypto import SUFFIX, CryptoError, NoKey, is_sealed
 from .durations import parse_duration
 from .engine import engine_for
 from .manifest import from_iso, fsync_path, is_good, iso, list_runs, utcnow
@@ -50,6 +51,7 @@ from .mysql import explain, mysql_errors
 from .mysqltools import query, source_endpoint
 from .receiver import MEASURE_EVERY, Receiver, receiver_lock
 from .remote import BinlogStore, RemoteError
+from .sealed import Sealer, seal_log_file, sealer_for
 from .secrets import mask
 from .tools import ToolError
 
@@ -64,11 +66,12 @@ _NEXT_FILE_WITHIN = 60
 class Writer:
     """Writes events into the pieces of one run."""
 
-    def __init__(self, folder: Path, compress: int) -> None:
-        self.folder, self.compress = folder, compress
+    def __init__(self, folder: Path, compress: int, sealer: Sealer | None = None) -> None:
+        self.folder, self.compress, self.sealer = folder, compress, sealer
         self.file = ""
         self.start = self.offset = 0
         self.last_kind = 0
+        self._facts: dict[str, int] = {}
         self._open: IO[bytes] | None = None
         self._written = 0
 
@@ -94,12 +97,16 @@ class Writer:
             path = self.folder / piece_name(self.file, self.start, "part")
             self._open = path.open("xb")
             self._written = 0
+            self._facts = {"length": 0}
             if self.offset == FIRST:
                 self._open.write(MAGIC)
+                self._facts = {"length": len(MAGIC), "created": split_header(raw)[0]}
         self._open.write(raw)
         self._written += len(raw)
         self.offset += len(raw)
         self.last_kind = raw[4]
+        self._facts["length"] += len(raw)
+        self._facts.update(last=raw[4], last_at=split_header(raw)[0])
 
     def sync(self) -> None:
         if self._open:
@@ -112,7 +119,8 @@ class Writer:
             return
         self._open.close()
         self._open = None
-        pack_part(self.folder / piece_name(self.file, self.start, "part"), self.compress)
+        part = self.folder / piece_name(self.file, self.start, "part")
+        pack_part(part, self.compress, self.sealer, self._facts)
         self._written = 0
 
     def close(self) -> None:
@@ -124,18 +132,32 @@ class Writer:
     def _store(self, name: str, content: bytes) -> None:
         temporary = self.folder / f".tmp-{name}"
         temporary.write_bytes(gzip.compress(content, self.compress, mtime=0))
+        if self.sealer:
+            target = self.folder / f"{name}{SUFFIX}"
+            seal_log_file(self.sealer, temporary, target, length=len(content))
+            temporary.unlink()
+            return
         fsync_path(temporary)
         temporary.rename(self.folder / name)
         fsync_path(self.folder)
 
 
-def pack_part(part: Path, compress: int) -> Path:
+def pack_part(
+    part: Path, compress: int, sealer: Sealer | None = None, known: dict[str, int] | None = None
+) -> Path:
+    """Finish a piece, encrypted when that is configured. `known` is what Piece.look() finds."""
     final = part.with_suffix(".gz")
     temporary = part.with_name(f".tmp-{final.name}")
     with part.open("rb") as plain, temporary.open("wb") as raw:
         with gzip.GzipFile("", "wb", compress, raw, mtime=0) as packed:
             while block := plain.read(1024 * 1024):
                 packed.write(block)
+    if sealer:
+        final = final.with_name(f"{final.name}{SUFFIX}")
+        seal_log_file(sealer, temporary, final, **(known or Piece.of(part).look()))
+        temporary.unlink()
+        part.unlink()
+        return final
     fsync_path(temporary)
     temporary.rename(final)
     part.unlink()
@@ -143,14 +165,15 @@ def pack_part(part: Path, compress: int) -> Path:
     return final
 
 
-def tidy(folder: Path, compress: int) -> None:
+def tidy(folder: Path, compress: int, sealer: Sealer | None = None) -> None:
     """Finish what a process left that was killed. An event that was cut off is dropped."""
     for series in all_series(folder):
         for path in series.folder.glob(".tmp-*"):
             path.unlink()
         for path in series.folder.glob("*.part"):
-            if path.with_suffix(".gz").exists():  # it had just been packed
-                path.unlink()
+            packed = path.with_suffix(".gz")
+            if packed.exists() or packed.with_name(f"{packed.name}{SUFFIX}").exists():
+                path.unlink()  # it had just been packed
         for piece in [p for p in series.pieces if not p.packed and p.path.exists()]:
             kept, _, last = whole_events(piece)
             if not last:
@@ -158,7 +181,17 @@ def tidy(folder: Path, compress: int) -> None:
                 continue
             with piece.path.open("r+b") as fh:
                 fh.truncate(kept)
-            pack_part(piece.path, compress)
+            pack_part(piece.path, compress, sealer)
+
+
+def _end_of(piece: Piece) -> dict[str, int]:
+    """How a piece ends: its length, and the type and time of its last event."""
+    if is_sealed(piece.path):
+        return piece.facts
+    found = {"length": piece.length}
+    if raw := whole_events(piece)[2]:
+        found |= {"last": raw[4], "last_at": split_header(raw)[0]}
+    return found
 
 
 class BinlogReceiver(Receiver):
@@ -171,8 +204,12 @@ class BinlogReceiver(Receiver):
         super().__init__(cfg)
         self.binlog = cfg.binlog
         self.source = source_endpoint(cfg.source)
-        self.expected = (BinlogError, ToolError, BackupError, mysql_errors(), OSError)
+        self.expected = (
+            *(BinlogError, ToolError, BackupError, ConfigError),
+            *(mysql_errors(), OSError),
+        )
         self._pending: tuple[datetime, datetime, Position] | None = None
+        self.sealer: Sealer | None = None
 
     def explain(self, exc: Exception) -> str:
         return explain(exc) if isinstance(exc, mysql_errors()) else str(exc)
@@ -189,8 +226,9 @@ class BinlogReceiver(Receiver):
                 raise BinlogError(problem)
             folder = archive_folder(self.storage, seen.server)
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.sealer = sealer_for(self.cfg)
             with receiver_lock(folder) as name:
-                tidy(folder, self.binlog.compress)
+                tidy(folder, self.binlog.compress, self.sealer)
                 self.state["server"] = seen.server
                 writer = self._where(seen, folder)
                 server_id = self.binlog.server_id or 2**31 | zlib.crc32(name.encode())
@@ -205,10 +243,10 @@ class BinlogReceiver(Receiver):
         if series:
             place = self._after(seen, series)
             if isinstance(place, Position):
-                writer = Writer(series.folder, self.binlog.compress)
-                last = whole_events(series.last)[2]
-                over = not series.last.length or place.offset == FIRST
-                writer.go_on(place, last_kind=ROTATE if over else last[4])
+                writer = Writer(series.folder, self.binlog.compress, self.sealer)
+                last = _end_of(series.last)
+                over = not last["length"] or place.offset == FIRST
+                writer.go_on(place, last_kind=ROTATE if over else last["last"])
                 return writer
             log.error("binary log: cannot go on after the last piece, starting anew: %s", place)
             self._save(began_again_at=iso(utcnow()), began_again_because=place)
@@ -216,15 +254,18 @@ class BinlogReceiver(Receiver):
         name = folder / series_name(began)
         if name.exists():
             raise BinlogError(f"{name} exists already, but is not a part of this log")
-        writer = Writer(name, self.binlog.compress)
+        writer = Writer(name, self.binlog.compress, self.sealer)
         writer.go_on(Position.of(file, FIRST))
         return writer
 
     def _after(self, seen: ServerLog, series: Series) -> Position | str:
         """The position to go on from, or why there is none."""
         last = series.last
-        _, _, raw = whole_events(last)
-        over = not last.length or (raw and raw[4] in (ROTATE, STOP))
+        try:
+            known = _end_of(last)
+        except (NoKey, BinlogError) as exc:
+            return str(exc)
+        over = not known["length"] or known.get("last") in (ROTATE, STOP)
         end = Position(last.number, last.end, last.file)
         files = {Position.of(file, FIRST).number: file for file in seen.sizes}
         following = files.get(last.number + 1)
@@ -236,8 +277,8 @@ class BinlogReceiver(Receiver):
             if over and following:
                 return Position(last.number + 1, FIRST, following)
             return end
-        if following and raw and raw[4] == ROTATE:
-            pause = created(self.cfg.source, seen, following) - split_header(raw)[0]
+        if following and known.get("last") == ROTATE:
+            pause = created(self.cfg.source, seen, following) - known["last_at"]
             if 0 <= pause <= _NEXT_FILE_WITHIN:
                 return Position(last.number + 1, FIRST, following)
         return f"the server has deleted {last.file}, which had not been received to its end"

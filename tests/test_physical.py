@@ -145,6 +145,7 @@ def test_restore_cluster_command(tmp_path, source, tablespaced, compress):
 
 
 @integration
+@pytest.mark.usefixtures("plain_files")
 def test_damage_is_found(tmp_path, source, tablespaced):
     cfg = physical_config(tmp_path, tablespaced, compress=0)
     run = run_physical_backup(cfg)
@@ -170,6 +171,7 @@ def test_damage_is_found(tmp_path, source, tablespaced):
 
 
 @integration
+@pytest.mark.usefixtures("plain_files")
 def test_missing_wal_is_found(tmp_path, source, tablespaced):
     run = run_physical_backup(physical_config(tmp_path, tablespaced, compress=0))
     wal = run.path / "pg_wal.tar"

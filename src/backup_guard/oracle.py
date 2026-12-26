@@ -23,6 +23,7 @@ from typing import Any
 
 from . import oracletools
 from .config import Config, SourceConfig
+from .crypto import open_file, open_unpacked
 from .durations import parse_duration
 from .engine import DatabaseExists, Engine, Finding, Loaded, Row
 from .oracletools import (
@@ -509,7 +510,7 @@ class Oracle(Engine):
     def dump_problem(self, path: Path, entry: dict[str, Any]) -> str | None:
         size = 0
         try:
-            with gzip.open(path) if path.suffix == ".gz" else path.open("rb") as fh:
+            with open_unpacked(path) as fh:
                 while block := fh.read(4 * 1024 * 1024):
                     size += len(block)
         except (OSError, EOFError, zlib.error) as exc:
@@ -519,7 +520,8 @@ class Oracle(Engine):
         return None
 
     def globals_problem(self, path: Path) -> str | None:
-        text = path.read_text(encoding="utf-8").rstrip()
+        with open_file(path) as fh:
+            text = fh.read().decode().rstrip()
         return None if text.endswith(ACCOUNTS_END) else "is not complete"
 
     # -- restoring
@@ -599,7 +601,7 @@ class Oracle(Engine):
             if copy:  # it has none of its own
                 conn.run(f"grant {_NEEDED_RIGHTS} to {quote(name)}")
             try:
-                with gzip.open(path) if path.suffix == ".gz" else path.open("rb") as fh:
+                with open_unpacked(path) as fh:
                     write_file(conn, server.directory, dump_name, fh)
                 text = run_job(
                     server,

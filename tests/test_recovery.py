@@ -233,6 +233,7 @@ def copy_of(story, tmp_path):
     return SimpleNamespace(cfg=cfg, path=path, run=list_runs(tmp_path / "backups")[0])
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_a_damaged_segment(story, tmp_path):
     it = copy_of(story, tmp_path)
     archive = archive_of(it.cfg, it.run)
@@ -598,13 +599,14 @@ def test_everything_is_lost_but_the_bucket(alone, remote, tmp_path, sealed):  # 
             assert time.monotonic() < deadline, wanted - set(store.known)
             time.sleep(0.5)
         time.sleep(3)
+    sealed = sealed or bool(cfg.backup.encryption)
     assert all(k.endswith(".age") == sealed for k, _ in store.known.values())
     health = check_health(cfg)
     assert health.wal.offsite_at and not health.wal.offsite_error
 
     lost = tmp_path / "lost"
     (tmp_path / "backups").rename(lost)
-    identity = ["--identity", str(key)] if sealed else []
+    identity = ["--identity", str(key)] if key.exists() else []
     output = invoke(path, "fetch", "--wal", "-o", str(tmp_path / "back"), *identity)
     assert "WAL file(s)" in output
     fetched = str(tmp_path / "back" / run.run_id)

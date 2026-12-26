@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.9.0
+
+**Encrypted local backups**: dumps, copies of whole servers, WAL and binary log, for all databases. Configs work
+as before; `backup.encryption` turns it on. Read
+[If the secret key is lost, the backups are lost](docs/encryption.md#if-the-secret-key-is-lost-the-backups-are-lost)
+first.
+
+### Added
+
+- `backup.encryption`: each file is encrypted in the age format as soon as it is made, for one or more public keys.
+  No secret key is needed for that, nor for retention, checksums, off-site copies or receiving WAL and binary logs.
+  With `identity_file`, restore tests and recovery tests work as before. `work_dir` keeps the files off the backup
+  disk until they are encrypted.
+- Files that are encrypted already go off-site as they are, and `remote.encryption` is not needed any more to
+  protect the rest there.
+- `encrypt` encrypts backups, WAL and binary logs from before. They also stay usable as they are, together with
+  encrypted ones.
+- `--identity` for `restore`, `restore-cluster`, `restore-server`, `restore-test` and `verify`.
+- `decrypt` opens one file by hand, for where there is no `age` program.
+- `doctor` checks that the secret key fits, who can read it, and where it is, and lists what is not encrypted yet.
+
+### Changed
+
+- When `backup.encryption` is set, the restore tests need `backup.encryption.identity_file` or have to be turned off.
+
+Versions before 0.9 cannot read encrypted local backups, and would report them as damaged.
+
 ## 0.8.0
 
 **Incremental physical backups** for PostgreSQL 17 and newer: only what has changed since the last one.

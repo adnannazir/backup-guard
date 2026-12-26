@@ -30,6 +30,8 @@ from backup_guard.binlog_replay import Goal
 from backup_guard.binlog_stream import server_position
 from backup_guard.cli import main
 from backup_guard.config import Config, load_config
+from backup_guard.crypto import generate_key, keyring
+from backup_guard.cycle import do_restore_test
 from backup_guard.doctor import examine
 from backup_guard.manifest import list_runs, utcnow
 from backup_guard.mysql import MySQL
@@ -41,6 +43,7 @@ from backup_guard.status import check_health
 from backup_guard.verify import verify_run
 
 from . import mysql_servers
+from .conftest import files_with
 from .test_remote import config as bucket_config
 from .test_remote import keys, needs_s3, remote  # noqa: F401
 
@@ -842,6 +845,7 @@ def test_clean_up(cfg, source, shops, receiving):
     assert mysql_recovery.make_plan(new, folder, Goal()).start == mark.position
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_damage_is_found(cfg, source, scratch, shops, receiving):
     source.run("flush binary logs")
     run = run_backup(cfg)
@@ -882,6 +886,7 @@ def guard(path, *args, code=0):
 
 
 @needs_s3
+@pytest.mark.usefixtures("plain_files")
 def test_everything_from_the_command_line(
     cfg,
     source,
@@ -1023,3 +1028,61 @@ def test_by_hand(cfg, source, scratch, shops, receiving, tmp_path):
     shell(f"{tool} --database=one --start-position={position} {files} | {client}")
     wanted = {key: value for key, value in expected.items() if key[0] == "one"}
     assert difference(state_of(scratch), wanted) == []
+
+
+def test_encrypted_backups_and_log(cfg, source, scratch, tmp_path):
+    """Nothing readable is left, a restart needs no secret key, and all of it comes back."""
+    word = b"Zebra-crossing-4711"
+    key = tmp_path / "secret.key"
+    recipients = {"recipients": [generate_key(key)]}
+    data = cfg.model_dump(mode="json", exclude_none=True)
+    data["backup"] |= {"encryption": recipients, "compress": 0}
+    data["restore_test"]["enabled"] = False
+    blind = Config.model_validate(data)
+    data["backup"] = {**data["backup"], "encryption": {**recipients, "identity_file": str(key)}}
+    data["restore_test"] = {**data["restore_test"], "enabled": True}
+    cfg = Config.model_validate(data)
+
+    source.run("create database app")
+    source.run("create table words (id int primary key auto_increment, w text)", database="app")
+    insert = "insert into words (w) select repeat('Zebra-crossing-4711 ', 20) from {} limit 500"
+    source.run(insert.format("information_schema.columns"), database="app")
+    keyring.clear()
+    source.run("flush binary logs")
+    for _ in range(2):
+        with Receiving(blind) as receiving, source.connect() as conn:
+            receiving.wait_for(server_position(conn))
+            source.run(insert.format("information_schema.columns"), database="app")
+            source.run("flush binary logs")
+            receiving.wait_for(server_position(conn))
+            assert not receiving.receiver.state.get("began_again_because")
+    storage = cfg.backup.storage
+    folder = binlog.archives(storage)[0]
+    assert len(binlog.all_series(folder)) == 1 and binlog.check_archive(folder) == []
+    pieces = binlog.all_series(folder)[0].pieces
+    assert sum(p.packed for p in pieces) > 2
+    assert all(p.path.name.endswith(".gz.age") for p in pieces if p.packed)
+
+    run = run_backup(blind)
+    assert run.ok and "not_read" in verify_run(run), run.data["errors"]
+    assert files_with(storage, word) == []
+    event = do_restore_test(cfg)
+    assert event.ok, event.text()  # with the key, it can be tested
+    with Receiving(cfg) as receiving, source.connect() as conn:
+        receiving.wait_for(server_position(conn))
+        source.run(insert.format("information_schema.columns"), database="app")
+        source.run("flush binary logs")
+        receiving.wait_for(server_position(conn))
+        result = run_recovery_test(cfg, run)
+        assert result["ok"], result
+    assert files_with(storage, word) == []
+
+    path = tmp_path / "backup-guard.yml"
+    path.write_text(yaml.safe_dump(blind.model_dump(mode="json", exclude_none=True)))
+    command = ["-c", str(path), "restore-server", "--to", scratch.dsn, "--to-latest"]
+    keyring.clear()
+    refused = CliRunner().invoke(main, command)
+    assert refused.exit_code == 1 and "--identity" in refused.output
+    done = CliRunner().invoke(main, [*command, "--identity", str(key)])
+    assert done.exit_code == 0, done.output
+    assert scratch.run("select count(*) from words", database="app") == [(2000,)]

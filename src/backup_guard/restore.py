@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import RestoreTestConfig
+from .crypto import NoKey
 from .engine import DatabaseExists, engine_for
 from .incremental import read_chain, unpack_any
 from .manifest import Run, is_good
@@ -26,6 +27,7 @@ from .recovery import (
     tablespace_problem,
 )
 from .restore_test import RestoreTestError, missing_tables, object_check, row_check
+from .sealed import need_key_for
 from .tools import ToolError, find_tool, run_tool
 from .verify import file_problem
 from .wal import WalError
@@ -38,6 +40,12 @@ class RestoreError(Exception):
 
 
 def refuse_bad(run: Run, force: bool) -> None:
+    """Before any work is done: refuse a backup that is not good, or that cannot be decrypted."""
+    if run.path.is_dir():
+        try:
+            need_key_for(run)
+        except NoKey as exc:
+            raise RestoreError(str(exc)) from exc
     if is_good(run) or force:
         return
     verify = run.data.get("verify") or {}
@@ -132,7 +140,7 @@ def plan_recovery(
         plan = make_plan(run, find_archive(run, wal_dir), goal, program, work, covered_until)
         if problem := tablespace_problem(plan.tablespaces):
             raise RestoreError(problem)
-    except (WalError, OSError) as exc:
+    except (WalError, ToolError, OSError) as exc:
         raise RestoreError(str(exc)) from exc
     return plan
 

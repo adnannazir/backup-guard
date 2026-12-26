@@ -142,9 +142,9 @@ def _recover(
     socket_dir = Path(tempfile.mkdtemp(prefix="pgg-"))
     try:
         conf = isolate(root, data, socket_dir, bin_dir)
+        install(plan, data)
         with conf.open("a") as fh:
             fh.write(_CONF + config_lines(plan.settings))
-        install(plan, data)
         t0 = time.monotonic()
         with TemporaryServer(bin_dir, data, conf, root, limit) as copy:
             copy.wait_until_open(copy_endpoint(socket_dir, cfg.source.user))

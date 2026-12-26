@@ -145,6 +145,7 @@ def test_restore_test_catches_what_is_missing(tmp_path, source, scratch, shop):
     assert not checks_of(result, "no_such_db")["SQL checks"]["ok"]
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_corruption_is_detected_and_not_restored(tmp_path, source, scratch, shop):
     cfg = make_config(tmp_path, source, scratch)
     run = run_backup(cfg)
@@ -156,6 +157,7 @@ def test_corruption_is_detected_and_not_restored(tmp_path, source, scratch, shop
     assert not result["ok"] and not checks_of(result)["checksum"]["ok"]
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_truncated_globals_are_detected(tmp_path, source, scratch, shop):
     run = run_backup(make_config(tmp_path, source, scratch))
     path = run.path / "globals.sql"
@@ -167,6 +169,7 @@ def test_truncated_globals_are_detected(tmp_path, source, scratch, shop):
     assert any("not complete" in p for p in verify_run(run)["problems"])
 
 
+@pytest.mark.usefixtures("plain_files")
 def test_missing_database_fails_the_run_but_not_the_others(tmp_path, source, scratch, shop):
     cfg = make_config(tmp_path, source, scratch, databases=("shop", "does_not_exist"))
     run = run_backup(cfg)

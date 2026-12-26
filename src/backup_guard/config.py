@@ -134,6 +134,51 @@ class SourceConfig(_Strict):
         return self
 
 
+class EncryptionConfig(_Strict):
+    recipients: list[str] = Field(
+        default_factory=list, description="Public keys: age1..., ssh-ed25519 ... or ssh-rsa ..."
+    )
+    recipients_file: Path | None = Field(default=None, description="More of them, one per line.")
+    identity_file: Path | None = Field(
+        default=None,
+        description="Secret key. Only needed to fetch and to test off-site copies; "
+        "best kept away from the backup server.",
+    )
+
+    @model_validator(mode="after")
+    def _someone_can_read_it(self) -> EncryptionConfig:
+        if not self.recipients and not self.recipients_file:
+            raise ValueError("encryption needs recipients or recipients_file")
+        return self
+
+    @property
+    def keys(self) -> set[str]:
+        """The public keys, without the comments of SSH keys."""
+        return {" ".join(text.split()[:2]) for text in self.all_recipients()}
+
+    def all_recipients(self) -> list[str]:
+        lines = list(self.recipients)
+        if self.recipients_file:
+            try:
+                lines += self.recipients_file.read_text().splitlines()
+            except OSError as exc:
+                raise ConfigError(f"cannot read {self.recipients_file}: {exc.strerror}") from None
+        return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+
+
+class LocalEncryptionConfig(EncryptionConfig):
+    identity_file: Path | None = Field(
+        default=None,
+        description="Secret key. Backups are made without it. Restore tests need it, and so does "
+        "checking what is in a backup, beyond its checksums.",
+    )
+    work_dir: Path | None = Field(
+        default=None,
+        description="Files are written here until they are encrypted, for example a RAM disk. "
+        "Default: in the storage folder.",
+    )
+
+
 class BackupConfig(_Strict):
     storage: Path
     min_free_space_gb: float = 1.0
@@ -165,6 +210,9 @@ class BackupConfig(_Strict):
     block_ddl: bool = Field(
         default=False,
         description="MySQL and MariaDB: make schema changes wait while a database is dumped.",
+    )
+    encryption: LocalEncryptionConfig | None = Field(
+        default=None, description="Encrypt the backups on this disk as well, not only off-site."
     )
 
     @field_validator("compress")
@@ -346,33 +394,6 @@ class PhysicalConfig(_Strict):
         return self
 
 
-class EncryptionConfig(_Strict):
-    recipients: list[str] = Field(
-        default_factory=list, description="Public keys: age1..., ssh-ed25519 ... or ssh-rsa ..."
-    )
-    recipients_file: Path | None = Field(default=None, description="More of them, one per line.")
-    identity_file: Path | None = Field(
-        default=None,
-        description="Secret key. Only needed to fetch and to test off-site copies; "
-        "best kept away from the backup server.",
-    )
-
-    @model_validator(mode="after")
-    def _someone_can_read_it(self) -> EncryptionConfig:
-        if not self.recipients and not self.recipients_file:
-            raise ValueError("encryption needs recipients or recipients_file")
-        return self
-
-    def all_recipients(self) -> list[str]:
-        lines = list(self.recipients)
-        if self.recipients_file:
-            try:
-                lines += self.recipients_file.read_text().splitlines()
-            except OSError as exc:
-                raise ConfigError(f"cannot read {self.recipients_file}: {exc.strerror}") from None
-        return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
-
-
 class RemoteConfig(_Strict):
     bucket: str = Field(min_length=1)
     prefix: str = Field(default="backup-guard", description="Folder inside the bucket.")
@@ -396,7 +417,9 @@ class RemoteConfig(_Strict):
     checksums: bool = Field(
         default=True, description="Send SHA-256 checksums. Turn off for servers that refuse them."
     )
-    encryption: EncryptionConfig | None = None
+    encryption: EncryptionConfig | None = Field(
+        default=None, description="Default: same as `backup.encryption`."
+    )
     prune: bool = Field(
         default=True, description="Off: never delete off-site, for keys that may not delete."
     )
@@ -559,6 +582,38 @@ class Config(_Strict):
                 "MySQL cannot check the host name while it copies itself, so physical backups do "
                 "not work with sslmode verify-full; verify-ca is the strictest one"
             )
+
+    @model_validator(mode="after")
+    def _keys_fit_together(self) -> Config:
+        enc, remote = self.backup.encryption, self.remote
+        if enc is None:
+            return self
+        if not enc.identity_file:
+            needing = {
+                "restore_test.enabled": self.logical
+                and self.restore_test
+                and self.restore_test.enabled,
+                "physical.restore_test.enabled": self.physical
+                and self.physical.restore_test.enabled,
+            }
+            if names := [name for name, on in needing.items() if on]:
+                raise ValueError(
+                    "restore tests have to read the encrypted backups: set "
+                    "backup.encryption.identity_file, or turn the tests off with "
+                    f"{' and '.join(f'{name}: false' for name in names)}"
+                )
+        if remote and remote.encryption and remote.encryption.keys != enc.keys:
+            raise ValueError(
+                "remote.encryption and backup.encryption have to name the same public keys, "
+                "because files that are encrypted here go off-site as they are; leave "
+                "remote.encryption out to use the same ones"
+            )
+        return self
+
+    @property
+    def offsite_encryption(self) -> EncryptionConfig | None:
+        """What protects the off-site copies: their own setting, or that of the local ones."""
+        return (self.remote.encryption if self.remote else None) or self.backup.encryption
 
     @property
     def wal(self) -> WalConfig | None:
