@@ -67,7 +67,7 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 | | |
 | --- | --- |
 | **Database dumps** | One for each database, with the database's own program: `pg_dump`, `mysqldump`, `mariadb-dump` or, for the schemas of Oracle, Data Pump. Users and their rights are saved as well |
-| **Copies of the whole server** | For fast recovery of everything at once: `pg_basebackup` for PostgreSQL, the clone plugin for [MySQL](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md#copies-of-the-whole-server), `mariadb-backup` for MariaDB |
+| **Copies of the whole server** | For fast recovery of everything at once: `pg_basebackup` for PostgreSQL, the clone plugin for [MySQL](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md#copies-of-the-whole-server), `mariadb-backup` for MariaDB. With PostgreSQL 17 or newer, [most of them can hold only what has changed](https://github.com/adnannazir/backup-guard/blob/main/docs/incremental.md) |
 | **Recovery to an exact moment** | Receives the WAL of PostgreSQL, or the binary log of MySQL and MariaDB, all the time, and brings the server back as it was at any second since a backup. How: [PostgreSQL](https://github.com/adnannazir/backup-guard/blob/main/docs/point-in-time.md), [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql-point-in-time.md) |
 | **Verify** | SHA-256 of every file; each dump must be readable to its end, and so must each server copy; for PostgreSQL, every file has to match its own `backup_manifest`. Kept backups are read again every week |
 | **Restore test** | Dumps are restored into a scratch server: every table, exact row counts of the very same dump, indexes, constraints, views, stored code, and your own SQL checks. Server copies are started in isolation, opened, and checked page by page. For the WAL and the binary log, a copy is recovered to one exact position and every table compared with what the server held there |
@@ -106,7 +106,7 @@ docker run --rm -v ./backup-guard.yml:/etc/backup-guard/backup-guard.yml:ro \
 ```
 
 The images are for x86-64 and ARM64. To stay on one version of backup-guard, put it in front, like
-`0.7.0-postgres-17`. `latest` is the image for PostgreSQL 19.
+`0.8.0-postgres-17`. `latest` is the image for PostgreSQL 19.
 
 **pip.** Needs the client programs of your database on the PATH. For Oracle, none are needed:
 
@@ -227,7 +227,7 @@ more servers, use one config file each.
 | `backup-guard push`, `backup-guard fetch [RUN] -o FOLDER` | Copy to, or bring back from, off-site storage |
 | `backup-guard keygen -o FILE` | Make a key pair for encryption |
 | `backup-guard prune [--dry-run] [--remote]` | Apply the retention rules |
-| `backup-guard delete RUN` | Delete one backup, for example a damaged one |
+| `backup-guard delete RUN` | Delete one backup, for example a damaged one. Not one that others build on |
 | `backup-guard report`, `backup-guard metrics` | Write the HTML page, print the metrics |
 
 Exit codes: `0` all good, `1` something failed, `2` config error, `3` another run is in progress.
@@ -285,6 +285,7 @@ on their way. [The statements are here](https://github.com/adnannazir/backup-gua
 - [Configuration](https://github.com/adnannazir/backup-guard/blob/main/docs/configuration.md): every option
 - [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md): versions, rights, the scratch server, limits
 - [Oracle Database](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md): versions, rights, how the files travel, limits, RMAN
+- [Incremental backups](https://github.com/adnannazir/backup-guard/blob/main/docs/incremental.md) of PostgreSQL 17 and newer
 - Recovery to an exact moment: [PostgreSQL](https://github.com/adnannazir/backup-guard/blob/main/docs/point-in-time.md),
   [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql-point-in-time.md)
 - [Restoring](https://github.com/adnannazir/backup-guard/blob/main/docs/restore.md): what to do when you need a backup, with and without this tool
@@ -295,7 +296,6 @@ on their way. [The statements are here](https://github.com/adnannazir/backup-gua
 
 ## Roadmap
 
-- Incremental physical backups (PostgreSQL 17 and newer)
 - Encryption of the local copies
 
 ## License

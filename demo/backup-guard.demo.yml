@@ -35,6 +35,7 @@ restore_test:
 # Also copy the whole cluster, start that copy and look inside.
 physical:
   every: 10m
+  full_every: 1h    # in between, only what has changed
   checkpoint: fast
   retention: {keep_last: 2, daily: 1, weekly: 0, monthly: 0}
   # Receive every change, and prove that a copy can be brought to one exact moment.

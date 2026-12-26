@@ -127,6 +127,10 @@ def do_backup(cfg: Config, kind: str = "logical") -> Event:
         f"{human_duration(f['duration_s'])}"
         for f in run.files
     ]
+    if run.parent_id:
+        details.append(f"only what has changed since {run.parent_id}")
+    if why := run.data.get("full_because"):
+        details.append(f"a full one: {why}")
     details += run.data["errors"] or result["problems"]
     ok = run.ok and result["ok"]
     count = len(run.data["databases"])
@@ -235,11 +239,9 @@ def do_push(cfg: Config, run_id: str | None = None) -> tuple[Event, Listing | No
         store = RemoteStore(cfg)
         listing = store.list()
         runs = _own_runs(cfg)
-        if run_id:
-            runs = [r for r in runs if r.run_id == run_id]
-            if not runs:
-                return Event("offsite", False, "off-site copy failed", [f"no run {run_id}"]), None
-        for run in store.pending(runs, listing):
+        if run_id and not any(r.run_id == run_id for r in runs):
+            return Event("offsite", False, "off-site copy failed", [f"no run {run_id}"]), None
+        for run in store.pending(runs, listing, run_id):
             info = store.push(run)
             copied.append(run)
             details.append(f"{run.run_id}: {human_size(info['size'])} to {store.describe()}")

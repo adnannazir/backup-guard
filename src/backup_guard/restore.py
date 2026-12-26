@@ -10,9 +10,10 @@ from typing import Any
 
 from .config import RestoreTestConfig
 from .engine import DatabaseExists, engine_for
+from .incremental import read_chain, unpack_any
 from .manifest import Run, is_good
 from .pgtools import Endpoint
-from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
+from .physical import ArchiveError, point_tablespaces, tablespace_oid
 from .physical_test import find_bin_dir
 from .recovery import (
     Goal,
@@ -40,7 +41,7 @@ def refuse_bad(run: Run, force: bool) -> None:
     if is_good(run) or force:
         return
     verify = run.data.get("verify") or {}
-    why = run.data.get("errors") or verify.get("problems") or [run.status]
+    why = run.data.get("errors") or verify.get("problems") or [run.broken or run.status]
     raise RestoreError(f"backup {run.run_id} is not good ({why[0]}); use --force to try anyway")
 
 
@@ -154,9 +155,11 @@ def restore_cluster(
     force: bool = False,
     plan: Plan | None = None,
     bin_dir: Path | None = None,
+    work_dir: Path | None = None,
 ) -> list[str]:
     """Unpack a physical backup into an empty folder, ready to be started.
 
+    An incremental one is put together first, from pieces in `work_dir`.
     With a plan, PostgreSQL goes on to the chosen moment when it starts.
     """
     refuse_bad(run, force)
@@ -169,8 +172,11 @@ def restore_cluster(
             "for each with --tablespace OID=FOLDER"
         )
     try:
-        files = unpack_cluster(run, data_dir, tablespaces)
+        files = unpack_any(run, data_dir, tablespaces, bin_dir=bin_dir, work_dir=work_dir)
         lines = [f"unpacked {files} files, all matching backup_manifest"]
+        if run.parent_id:
+            names = ", ".join(r.run_id for r in read_chain(run))
+            lines = [f"put {files} files together from {names}, all matching backup_manifest"]
         try:
             find_tool("pg_verifybackup")
         except ToolError:

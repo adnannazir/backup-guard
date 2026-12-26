@@ -27,10 +27,11 @@ def run_rows(health: Health) -> list[dict[str, Any]]:
         verify = run.data.get("verify") or {}
         copy = run.data.get("remote")
         errors = run.data.get("errors", []) + (verify.get("problems") or [])
+        errors += [run.broken] if run.broken else []
         rows.append(
             {
                 "run_id": run.run_id,
-                "type": run.type,
+                "type": "changes" if run.parent_id else run.type,
                 "status": _state(run),
                 "good": is_good(run),
                 "databases": len(run.data.get("databases") or []),

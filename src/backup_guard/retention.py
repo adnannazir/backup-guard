@@ -18,6 +18,8 @@ servers that share a folder never use up each other's places. The safety rules:
 6. Unfinished (.partial) folders older than a day are deleted; a crash left them behind.
 7. Runs without a readable manifest, and folders whose names are not run ids, are never
    touched.
+8. A run stays as long as a run that is kept builds on it. With incremental backups, the weekly
+   and monthly places go to full ones, so that a kept week is one backup and not seven.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import RetentionConfig
-from .manifest import PARTIAL_SUFFIX, Run, is_good, parse_run_id
+from .manifest import PARTIAL_SUFFIX, Run, ancestors, is_good, parse_run_id
 
 log = logging.getLogger(__name__)
 
@@ -55,12 +57,16 @@ def restore_failed(run: Run) -> bool:
     return bool(run.restore_test) and not run.restore_test.get("ok")
 
 
-def _bucketed(runs: Iterable[Run], key: Callable[[datetime], tuple]) -> list[Run]:
+def _bucketed(
+    runs: Iterable[Run], key: Callable[[datetime], tuple], prefer_full: bool = False
+) -> list[Run]:
     """Newest run per bucket, newest bucket first."""
     buckets: OrderedDict[tuple, Run] = OrderedDict()
     for run in sorted(runs, key=lambda r: r.run_id, reverse=True):
         bucket = key(run.started_at)
-        if bucket not in buckets:
+        if bucket not in buckets or (
+            prefer_full and buckets[bucket].parent_id and not run.parent_id
+        ):
             buckets[bucket] = run
     return list(buckets.values())
 
@@ -74,8 +80,10 @@ def _slots(runs: list[Run], policy: RetentionConfig) -> dict[str, list[str]]:
 
     mark(sorted(runs, key=lambda r: r.run_id)[-policy.keep_last :], "newest")
     mark(_bucketed(runs, lambda d: (d.year, d.month, d.day))[: policy.daily], "daily")
-    mark(_bucketed(runs, lambda d: tuple(d.isocalendar())[:2])[: policy.weekly], "weekly")
-    mark(_bucketed(runs, lambda d: (d.year, d.month))[: policy.monthly], "monthly")
+    weeks = _bucketed(runs, lambda d: tuple(d.isocalendar())[:2], prefer_full=True)
+    mark(weeks[: policy.weekly], "weekly")
+    months = _bucketed(runs, lambda d: (d.year, d.month), prefer_full=True)
+    mark(months[: policy.monthly], "monthly")
     return kept
 
 
@@ -123,7 +131,18 @@ def _plan_group(runs: list[Run], policy: RetentionConfig, now: datetime) -> Prun
                 plan.keep[run.run_id] = ["failed a later check, kept for its age"]
         else:
             plan.delete.append((run, f"{run.status} run, a newer good backup exists"))
+    _keep_what_is_needed(plan, finished)
     return plan
+
+
+def _keep_what_is_needed(plan: PrunePlan, runs: list[Run]) -> None:
+    for run in [r for r in runs if r.run_id in plan.keep]:
+        for needed in ancestors(run, runs):
+            plan.keep.setdefault(needed.run_id, [f"needed by {run.run_id}"])
+    plan.delete = [(run, why) for run, why in plan.delete if run.run_id not in plan.keep]
+    if any(run.parent_id for run, _ in plan.delete):
+        # Those that need others go first, so that no moment leaves one without its beginning.
+        plan.delete.sort(key=lambda item: item[0].run_id, reverse=True)
 
 
 def plan_prune(
@@ -185,7 +204,11 @@ def apply_prune(plan: PrunePlan, dry_run: bool = False) -> tuple[list[str], list
     """Returns (deleted names, errors). One folder that cannot be deleted stops nothing else."""
     deleted: list[str] = []
     errors: list[str] = []
+    still_there: set[str] = set()
+    doomed = [run for run, _ in plan.delete]
     for run, reason in plan.delete:
+        if run.run_id in still_there:
+            continue  # one that builds on it could not be deleted
         if dry_run:
             log.info("would delete %s (%s)", run.path.name, reason)
         else:
@@ -194,6 +217,7 @@ def apply_prune(plan: PrunePlan, dry_run: bool = False) -> tuple[list[str], list
             except OSError as exc:
                 log.error("cannot delete %s: %s", run.path.name, exc)
                 errors.append(f"cannot delete {run.path.name}: {exc}")
+                still_there |= {r.run_id for r in ancestors(run, doomed)}
                 continue
             log.info("deleted %s (%s)", run.path.name, reason)
         deleted.append(run.path.name)

@@ -47,9 +47,16 @@ def find_tool(name: str) -> str:
 
 
 def run_tool(
-    args: Sequence[str], endpoint: Target, stdout=None, timeout: float | None = None
+    args: Sequence[str],
+    endpoint: Target,
+    stdout=None,
+    timeout: float | None = None,
+    expected: str | None = None,
 ) -> str:
-    """Run a client tool. Returns stdout text when not redirected."""
+    """Run a client tool. Returns stdout text when not redirected.
+
+    A warning with the `expected` words in it is not passed on.
+    """
     tool = find_tool(args[0])
     name = os.path.basename(args[0])
     cmd = [tool, *args[1:]]
@@ -69,6 +76,8 @@ def run_tool(
     err = mask(proc.stderr.decode(errors="replace").strip()) if proc.stderr else ""
     if proc.returncode != 0:
         raise ToolError(f"{name} failed (exit {proc.returncode}): {err[-2000:]}", err)
+    if expected:
+        err = "\n".join(line for line in err.splitlines() if expected not in line)
     if err:  # it worked, but had something to say, for example about circular foreign keys
         log.warning("%s: %s", name, err[-2000:])
     if stdout is None and proc.stdout is not None:

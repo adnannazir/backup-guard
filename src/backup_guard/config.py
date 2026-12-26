@@ -310,6 +310,11 @@ class BinlogConfig(_Strict):
 
 class PhysicalConfig(_Strict):
     every: Duration = "1w"
+    full_every: Duration | None = Field(
+        default=None,
+        description="PostgreSQL 17 or newer: copy everything only this often, and in between only "
+        "what has changed since the copy before. Default: always everything.",
+    )
     compress: int = Field(default=6, ge=0, le=9, description="gzip level, 0 for none.")
     checkpoint: Literal["fast", "spread"] = Field(
         default="spread", description="PostgreSQL only: how fast the server begins the backup."
@@ -333,6 +338,12 @@ class PhysicalConfig(_Strict):
         description="MySQL only: tables that are not InnoDB, as database.table, may come back "
         "without their rows. * stands for anything. Any other such table fails the backup.",
     )
+
+    @model_validator(mode="after")
+    def _full_ones_are_rarer(self) -> PhysicalConfig:
+        if self.full_every and parse_duration(self.full_every) <= parse_duration(self.every):
+            raise ValueError("full_every has to be longer than every")
+        return self
 
 
 class EncryptionConfig(_Strict):
@@ -533,6 +544,8 @@ class Config(_Strict):
             raise ValueError("physical backups are not for Oracle")
         if physical.wal:
             raise ValueError("physical.wal is for PostgreSQL; for this engine, see binlog")
+        if physical.full_every:
+            raise ValueError("physical.full_every is for PostgreSQL")
         if "checkpoint" in physical.model_fields_set:
             raise ValueError("physical.checkpoint is for PostgreSQL")
         if engine == "mariadb":

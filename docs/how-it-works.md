@@ -30,7 +30,7 @@ received and the [recovery test](point-in-time.md#how-it-is-checked) is due, tha
     SHOP.dmp.gz                or, for Oracle, one Data Pump file per schema
   2026-12-15T021500Z/          a physical run
     manifest.json
-    base.tar.gz  pg_wal.tar.gz  backup_manifest
+    base.tar.gz  pg_wal.tar.gz  backup_manifest     an incremental one looks the same
     data.tar.gz                or, for MySQL and MariaDB, the whole data directory
   wal/7360000000000000000/     WAL of one cluster, named after its system identifier
     000000010000000000000005.gz
@@ -58,6 +58,7 @@ counted separately. On top of that:
 | A backup is dated in the future (wrong clock) | Nothing is deleted |
 | No good backup exists | Nothing is deleted |
 | The newest good backup, and the newest one that passed a restore test | Always kept |
+| A kept [incremental backup](incremental.md) builds on it | Always kept |
 | A backup fails a later check | Reported. It does not take the place of a good one, but stays as long as it would have stayed undamaged, because part of it may be the only copy of something |
 | The manifest cannot be read | Reported, never deleted automatically |
 | Files of a kept backup are missing | Counts as damaged, whatever the manifest says |
@@ -87,7 +88,8 @@ Ownership and grants are not restored in the test, because the users do not exis
 gets a configuration of its own: no network, no WAL archiving, no replication, no preloaded
 libraries, and its tablespaces in new folders. Then:
 
-- every file matches `backup_manifest`, and `pg_verifybackup` accepts the files and the WAL
+- every file matches `backup_manifest`, and `pg_verifybackup` accepts the files and the WAL. An
+  [incremental backup](incremental.md) is put together first, with all that it builds on
 - the server starts and replays the WAL, and every database opens
 - your SQL checks return true
 - `pg_checksums` finds every page good, if the cluster uses data checksums

@@ -7,6 +7,7 @@ import re
 import shutil
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from psycopg import sql
 
 from . import pgtools
 from .config import Config, SourceConfig
-from .durations import parse_duration
+from .durations import human_duration, parse_duration
 from .engine import DatabaseExists, Engine, Finding, Loaded, Row
 from .pgtools import (
     Endpoint,
@@ -355,6 +356,8 @@ class Postgres(Engine):
                 found.append((False, "physical backups need max_wal_senders of 2 or more"))
             else:
                 found.append((True, "the backup user may copy the whole cluster"))
+            if cfg.physical.full_every:
+                found += self._summary_findings(cfg, source, major)
             if cfg.physical.restore_test.enabled:
                 try:
                     check_can_run()
@@ -364,6 +367,38 @@ class Postgres(Engine):
                     found.append((False, f"physical restore test: {exc}"))
         if cfg.wal:
             found += self._wal_findings(cfg, source, major)
+        return found
+
+    @staticmethod
+    def _summary_findings(cfg: Config, source: Endpoint, major: int) -> list[Finding]:
+        from .incremental import OLDEST, find_combiner, summaries_problem
+
+        with source.connect() as conn:
+            settings = dict(
+                conn.execute(
+                    "select name, setting from pg_settings"
+                    " where name in ('summarize_wal', 'wal_summary_keep_time')"
+                ).fetchall()
+            )
+        if major < OLDEST:
+            problem = summaries_problem(major, None)
+            return [(True, f"{problem}, so every physical backup will be a full one")]
+        found: list[Finding] = []
+        if summaries_problem(major, settings.get("summarize_wal")):
+            text = "every physical backup will be a full one until you run on the server: "
+            sql = "ALTER SYSTEM SET summarize_wal = on; SELECT pg_reload_conf();"
+            found.append((False, text + sql))
+        else:
+            found.append((True, "the server keeps track of what changes (summarize_wal)"))
+        keep = timedelta(minutes=int(settings.get("wal_summary_keep_time") or 0))
+        if keep and keep <= parse_duration(cfg.physical.every):
+            after = human_duration(keep.total_seconds())
+            text = f"the server forgets what has changed after {after}"
+            found.append((False, f"{text}; raise wal_summary_keep_time above physical.every"))
+        try:
+            find_combiner(major, cfg.physical.restore_test.bin_dir)
+        except ToolError as exc:
+            found.append((False, str(exc)))
         return found
 
     @staticmethod

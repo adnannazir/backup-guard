@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.8.0
+
+**Incremental physical backups** for PostgreSQL 17 and newer: only what has changed since the last one.
+Configs work as before; `physical.full_every` turns them on. See
+[PostgreSQL: incremental backups](docs/incremental.md).
+
+### Added
+
+- `physical.full_every`: a full physical backup only this often, and incremental ones in between. When the
+  server cannot say what has changed, or anything is wrong with the last backup, a full one is made, and
+  the message says why. Servers older than 17 always get full ones.
+- Restore tests, recovery tests and `restore-cluster` put an incremental backup and those it builds on
+  together, with `pg_combinebackup`. `--work-dir` chooses where the pieces go.
+- Retention never deletes a backup that a kept one builds on, and prefers full ones for the weekly and
+  monthly places. A backup that builds on a damaged or missing one counts as damaged.
+- `push` copies whatever a backup builds on before it, and `fetch` brings it back too.
+- `doctor` checks `summarize_wal`, `wal_summary_keep_time` and `pg_combinebackup`.
+
+### Changed
+
+- `delete` refuses a backup that others build on, unless `--force` is given.
+
+Versions before 0.8 do not know incremental backups and would treat them as full ones. Before you go
+back to one, set `full_every: null`, take a full backup and delete the incremental ones.
+
 ## 0.7.0
 
 **Copies of the whole server** for MySQL and MariaDB, for a fast way back. Configs work as before; a

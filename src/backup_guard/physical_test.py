@@ -30,10 +30,11 @@ from psycopg.conninfo import make_conninfo
 
 from .config import Config, PhysicalTestConfig
 from .durations import human_size, parse_duration
+from .incremental import read_chain, room_needed, unpack_any
 from .manifest import Run, iso, utcnow
 from .mysql_server import stop_leftover
 from .pgtools import Endpoint, lift_limits, list_tables, tool_major_version
-from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
+from .physical import ArchiveError, point_tablespaces, tablespace_oid
 from .recovery import own_tablespaces
 from .restore_test import RestoreTestError, _check, log_checks, run_sql_checks
 from .secrets import mask
@@ -85,18 +86,21 @@ lc_messages = 'C'
 """
 
 
+def program_folders(major: int, configured: Path | None = None) -> list[Path]:
+    """Where the programs of this major version may be."""
+    if configured:
+        return [configured]
+    return [
+        Path(f"/usr/lib/postgresql/{major}/bin"),
+        Path(f"/usr/pgsql-{major}/bin"),
+        Path(f"/opt/homebrew/opt/postgresql@{major}/bin"),
+        *(Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p),
+    ]
+
+
 def find_bin_dir(major: int, configured: Path | None = None) -> Path:
     """The folder with the server programs of this major version."""
-    if configured:
-        candidates = [configured]
-    else:
-        candidates = [
-            Path(f"/usr/lib/postgresql/{major}/bin"),
-            Path(f"/usr/pgsql-{major}/bin"),
-            Path(f"/opt/homebrew/opt/postgresql@{major}/bin"),
-            *(Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p),
-        ]
-    for folder in candidates:
+    for folder in program_folders(major, configured):
         if all((folder / tool).is_file() for tool in SERVER_TOOLS):
             if tool_major_version(str(folder / "postgres")) == major:
                 return folder
@@ -299,10 +303,13 @@ def _test_copy(
     # A short path: socket names are limited to about 100 characters.
     socket_dir = Path(tempfile.mkdtemp(prefix="pgg-"))
     try:
-        files = unpack_cluster(run, data, tablespaces)
-        checks.append(
-            _check("files", True, f"{files} files, {human_size(_unpacked_size(run))}, all match")
+        files = unpack_any(
+            run, data, tablespaces, bin_dir=bin_dir, work_dir=root, sync=False, timeout=limit
         )
+        detail = f"{files} files, {human_size(_unpacked_size(run))}, all match"
+        if run.parent_id:
+            detail = f"{files} files, put together from {len(read_chain(run))} backups, all match"
+        checks.append(_check("files", True, detail))
         run_tool([str(bin_dir / "pg_verifybackup"), str(data)], offline, timeout=limit)
         checks.append(_check("pg_verifybackup", True, "files and WAL are good"))
         if own := own_tablespaces(run, data, bin_dir / "pg_waldump"):
@@ -355,7 +362,7 @@ def run_physical_test(cfg: Config, run: Run) -> dict[str, Any]:
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     remove_leftovers(work, cfg.backup.storage)
     # WAL and what recovery writes come on top of the unpacked files.
-    need = int(_unpacked_size(run) * 1.1) + 64 * 1024**2
+    need = int(room_needed(run) * 1.1) + 64 * 1024**2
     free = shutil.disk_usage(work).free
     if free < need:
         raise RestoreTestError(

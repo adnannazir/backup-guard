@@ -51,7 +51,7 @@ def write_config(tmp_path, cfg: Config):
 
 
 def invoke(path, *args, code=0):
-    result = CliRunner().invoke(main, ["-c", str(path), *args])
+    result = CliRunner().invoke(main, ["-c", str(path), *map(str, args)])
     assert result.exit_code == code, (result.output, result.exception)
     return result.output
 

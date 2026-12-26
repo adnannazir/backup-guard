@@ -127,6 +127,7 @@ class Run:
 
     path: Path
     data: dict[str, Any] = field(default_factory=dict)
+    broken: str | None = None  # why a backup that this one builds on cannot be used
 
     @property
     def run_id(self) -> str:
@@ -135,6 +136,12 @@ class Run:
     @property
     def type(self) -> str:
         return self.data.get("type", "logical")
+
+    @property
+    def parent_id(self) -> str | None:
+        """The backup that this one holds only the changes since. None: it is a full one."""
+        parent = self.data.get("incremental_of")
+        return str(parent) if parent else None
 
     @property
     def source_key(self) -> str:
@@ -249,6 +256,7 @@ def list_runs(
         if child.name.endswith(PARTIAL_SUFFIX) and not include_partial:
             continue
         runs.append(Run.load(child))
+    link_chains(runs)
     if source_key:  # an unreadable manifest cannot say where it came from, so it always shows
         runs = [r for r in runs if r.source_key in (source_key, "")]
     runs.sort(key=lambda r: r.run_id)
@@ -263,9 +271,40 @@ def find_run(runs: list[Run], run_id: str | None, type: str | None = None) -> Ru
     return good[-1] if good else None
 
 
-def is_good(run: Run) -> bool:
-    """The job finished without errors and no later check found damage."""
+def is_intact(run: Run) -> bool:
+    """The job finished without errors and no later check found damage to its own files."""
     if not run.ok:
         return False
     verify = run.data.get("verify")
     return not (verify and not verify.get("ok"))
+
+
+def is_good(run: Run) -> bool:
+    """It can be restored: it is intact, and so is every backup that it builds on."""
+    return is_intact(run) and not run.broken
+
+
+def link_chains(runs: list[Run]) -> None:
+    """Find out which incremental backups cannot be used, because of one they build on."""
+    known = {(r.source_key, r.run_id): r for r in runs if r.status != "partial"}
+    for run in sorted(runs, key=lambda r: r.run_id):  # so a parent comes before its children
+        run.broken = None
+        if not run.parent_id:
+            continue
+        parent = known.get((run.source_key, run.parent_id))
+        if parent is None or parent.run_id >= run.run_id:
+            run.broken = f"it needs backup {run.parent_id}, which is not there"
+        elif not is_good(parent):
+            run.broken = f"it needs backup {run.parent_id}, which is not good"
+
+
+def ancestors(run: Run, runs: list[Run]) -> list[Run]:
+    """The backups that this one builds on, the full one first. Leaves out what is missing."""
+    known = {(r.source_key, r.run_id): r for r in runs}
+    found: list[Run] = []
+    while run.parent_id and run.parent_id < run.run_id:
+        run = known.get((run.source_key, run.parent_id))
+        if run is None:
+            break
+        found.insert(0, run)
+    return found

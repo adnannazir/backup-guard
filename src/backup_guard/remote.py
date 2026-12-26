@@ -54,9 +54,12 @@ from .manifest import (
     MANIFEST,
     PARTIAL_SUFFIX,
     Run,
+    ancestors,
     is_good,
+    is_intact,
     is_plain_name,
     iso,
+    link_chains,
     load_state,
     parse_run_id,
     save_state,
@@ -89,6 +92,14 @@ _UPLOAD_PREFIX = ".upload-"
 
 class RemoteError(Exception):
     """The off-site storage refused something or returned something wrong."""
+
+
+def _is_run_id(text: object) -> bool:
+    try:
+        parse_run_id(str(text))
+    except ValueError:
+        return False
+    return True
 
 
 def source_id(source_key: str) -> str:
@@ -240,6 +251,7 @@ class RemoteStore:
                 text = f"missing or wrong size off-site: {', '.join(wrong)}"
                 run.data["verify"] = {"ok": False, "problems": [text]}
             listing.runs.append(run)
+        link_chains(listing.runs)
         return listing
 
     # ------------------------------------------------------------------ upload
@@ -293,6 +305,8 @@ class RemoteStore:
             }
             if run.data.get("wal"):  # tells the clean-up which WAL this backup needs
                 public["wal"] = run.data["wal"]
+            if run.parent_id:
+                public["incremental_of"] = run.parent_id
             write_json_atomic(temp / MANIFEST, public)
             self._put(temp / MANIFEST, self._key(run.run_id, MANIFEST), storage_class=False)
         finally:
@@ -352,14 +366,21 @@ class RemoteStore:
             upload.unlink()
         return result
 
-    def pending(self, runs: list[Run], listing: Listing) -> list[Run]:
-        """Good local runs that are not off-site yet, newest first."""
-        there = {r.run_id for r in listing.runs if is_good(r)}
-        return [
-            r
-            for r in reversed(runs)
-            if is_good(r) and not restore_failed(r) and r.run_id not in there
-        ]
+    def pending(self, runs: list[Run], listing: Listing, only: str | None = None) -> list[Run]:
+        """Good local runs that are not off-site yet, newest first, or what one run needs.
+
+        Whatever a run builds on goes before it.
+        """
+        there = {r.run_id for r in listing.runs if is_intact(r)}
+        queue: list[Run] = []
+        for run in reversed(runs):
+            chain = [*ancestors(run, runs), run]
+            if (only and run.run_id != only) or not is_good(run):
+                continue
+            if any(restore_failed(r) for r in chain):
+                continue
+            queue += [r for r in chain if r.run_id not in there and r not in queue]
+        return queue
 
     # ------------------------------------------------------------------ download
 
@@ -382,11 +403,32 @@ class RemoteStore:
             raise RemoteError(f"{name}: what came back does not match its checksum")
 
     def fetch(self, run_id: str, into: Path, identity_file: Path | None = None) -> Run:
-        """Download a run, decrypt it and verify it. The result looks like a local run."""
-        data = self._read_manifest(run_id)
+        """Download a run, decrypt it and verify it, and before it whatever it builds on.
+
+        The result looks like a local run.
+        """
+        if (into / run_id).exists():
+            raise RemoteError(f"{into / run_id} already exists")
+        manifests = {run_id: self._read_manifest(run_id)}
+        while parent := manifests[run_id].get("incremental_of"):
+            # Run ids sort by time, so this ends.
+            if not _is_run_id(parent) or parent >= run_id:
+                raise RemoteError(f"the off-site manifest of {run_id} is not valid: {parent!r}")
+            run_id = parent
+            manifests[run_id] = self._read_manifest(run_id)
+        for wanted, data in reversed(manifests.items()):
+            if len(manifests) > 1 and (into / wanted).exists():  # from an earlier fetch
+                run = Run.load(into / wanted)
+                if not verify_run(run)["ok"]:
+                    raise RemoteError(f"{into / wanted} already exists, and it is damaged")
+                continue
+            run = self._fetch_one(wanted, data, into, identity_file)
+        return run
+
+    def _fetch_one(
+        self, run_id: str, data: dict[str, Any], into: Path, identity_file: Path | None
+    ) -> Run:
         final = into / run_id
-        if final.exists():
-            raise RemoteError(f"{final} already exists")
         identities = None
         if data.get("encryption"):
             enc = self.remote.encryption
@@ -464,6 +506,8 @@ class RemoteStore:
         plan = self.plan(listing, now)
         deleted, errors = [], []
         doomed = [(r.run_id, why) for r, why in plan.delete]
+        going = [r for r, _ in plan.delete]
+        still_there: set[str] = set()
         if not plan.paused:
             doomed += [
                 (run_id, "unfinished upload")
@@ -471,12 +515,17 @@ class RemoteStore:
                 if now - newest > UNFINISHED_AGE
             ]
         for run_id, why in doomed:
+            if run_id in still_there:
+                continue  # one that builds on it could not be deleted
             log.info("%s off-site %s (%s)", "would delete" if dry_run else "deleting", run_id, why)
             if not dry_run:
                 try:
                     self.delete(run_id, listing)
                 except RemoteError as exc:
                     errors.append(str(exc))
+                    for run in going:
+                        if run.run_id == run_id:
+                            still_there |= {r.run_id for r in ancestors(run, going)}
                     continue
             deleted.append(run_id)
         return deleted, plan.paused, errors

@@ -7,6 +7,9 @@ A run holds what `pg_basebackup --format=tar --wal-method=stream` writes:
     pg_wal.tar.gz      the WAL needed to make the copy consistent
     backup_manifest    PostgreSQL's own list of every file with its SHA-256
 
+An incremental backup looks the same, but holds only what has changed since the backup before it:
+see incremental.py.
+
 The WAL in the run is enough to start the copy as it was when the backup ended. To go on from
 there to a later moment, PostgreSQL needs the WAL archive as well: see wal.py.
 """
@@ -23,7 +26,7 @@ import time
 import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from .backup import (
     BackupError,
@@ -36,7 +39,7 @@ from .backup import (
 )
 from .config import Config
 from .durations import parse_duration
-from .manifest import Run, iso
+from .manifest import Run, iso, utcnow
 from .pgtools import (
     Endpoint,
     identify_system,
@@ -48,6 +51,9 @@ from .pgtools import (
 from .secrets import mask
 from .tools import ToolError, run_tool
 from .wal import read_wal_range
+
+if TYPE_CHECKING:
+    from .incremental import Basis
 
 log = logging.getLogger(__name__)
 
@@ -92,6 +98,7 @@ def run_physical_backup(cfg: Config) -> Run:
         major, version = server_info(source)
         system_id = _system_identifier(source)
         databases = list_databases(source, [])
+        settings = _settings(source)
     except Exception as exc:
         raise BackupError(f"cannot connect to {source.describe()}: {mask(str(exc))}") from exc
     if major < 13:
@@ -100,18 +107,20 @@ def run_physical_backup(cfg: Config) -> Run:
     if client < major:
         raise BackupError(f"pg_basebackup {client} cannot copy a PostgreSQL {major} server")
 
-    run = start_run(
-        cfg,
-        "physical",
-        {
-            "source": source.describe(),
-            "server_version": version,
-            "server_major": major,
-            "system_identifier": system_id,
-            "client_version": client,
-            "databases": databases,
-        },
-    )
+    facts = {
+        "source": source.describe(),
+        "server_version": version,
+        "server_major": major,
+        "system_identifier": system_id,
+        "data_checksums": settings.get("data_checksums"),
+        "client_version": client,
+        "databases": databases,
+    }
+    from .incremental import choose_basis, summaries_problem  # it needs this module itself
+
+    problem = summaries_problem(major, settings.get("summarize_wal"))
+    basis = choose_basis(cfg, facts, problem, utcnow())
+    run = start_run(cfg, "physical", facts)
     log.info("physical backup %s from %s", run.run_id, source.describe())
     data = run.path / "data"
     t0 = time.monotonic()
@@ -134,7 +143,7 @@ def run_physical_backup(cfg: Config) -> Run:
         args.append(f"--max-rate={opts.max_rate}")
     try:
         try:
-            run_tool(args, source, timeout=parse_duration(opts.timeout).total_seconds())
+            _copy(run, source, args, parse_duration(opts.timeout).total_seconds(), basis)
             run.data["consistent_at"] = _server_clock(source)
             for path in sorted(data.iterdir()):
                 kept = path.rename(run.path / path.name)
@@ -152,6 +161,37 @@ def run_physical_backup(cfg: Config) -> Run:
         abandon_run(run)
         raise
     return run
+
+
+def _settings(source: Endpoint) -> dict[str, str]:
+    """Those that decide about incremental backups. summarize_wal is there from version 17 on."""
+    with source.connect() as conn:
+        rows = conn.execute(
+            "select name, setting from pg_settings"
+            " where name in ('data_checksums', 'summarize_wal', 'wal_summary_keep_time')"
+        ).fetchall()
+    return dict(rows)
+
+
+def _copy(run: Run, source: Endpoint, args: list[str], limit: float, basis: Basis) -> None:
+    """Copy only the changes, if there is something to build on and the server agrees."""
+    from .incremental import was_refused
+
+    why = basis.why_full
+    if basis.parent:
+        log.info("  only what has changed since %s", basis.parent.run_id)
+        try:
+            run_tool([*args, f"--incremental={basis.manifest}"], source, timeout=limit)
+            run.data["incremental_of"] = basis.parent.run_id
+            return
+        except ToolError as exc:
+            why = was_refused(exc)
+            if why is None:
+                raise
+    if why:
+        log.info("  a full one: %s", why)
+        run.data["full_because"] = why
+    run_tool(args, source, timeout=limit)
 
 
 def _kind(name: str) -> str:
@@ -282,8 +322,11 @@ def check_cluster(run: Run, sink: Callable[[str, bytes], None] | None = None, on
     return len(seen)
 
 
-def unpack_cluster(run: Run, data_dir: Path, tablespaces: dict[str, Path]) -> int:
-    """Write the cluster to data_dir, checking each file on the way.
+def unpack_cluster(run: Run, data_dir: Path, tablespaces: dict[str, Path], wal: bool = True) -> int:
+    """Write the files of this run to data_dir, checking each one on the way.
+
+    Without `wal`, the WAL is only checked. For an incremental run, this gives a piece that
+    PostgreSQL cannot start: see incremental.unpack_any.
 
     Every tablespace needs a new, empty folder: {oid: folder}. The original locations are
     never used, because on the source machine they belong to the running server.
@@ -309,6 +352,8 @@ def unpack_cluster(run: Run, data_dir: Path, tablespaces: dict[str, Path]) -> in
 
     def sink(name: str, block: bytes) -> None:
         nonlocal current
+        if not wal and name.startswith("pg_wal/"):
+            return
         if current is None or current[0] != name:
             if current:
                 current[1].close()

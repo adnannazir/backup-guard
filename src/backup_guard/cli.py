@@ -48,8 +48,9 @@ from .cycle import (
 from .doctor import examine
 from .durations import human_size, parse_duration
 from .engine import Finding, engine_for
+from .incremental import read_chain
 from .lock import LockBusy
-from .manifest import Run, find_run, is_good, list_runs, utcnow
+from .manifest import Run, ancestors, find_run, is_good, list_runs, utcnow
 from .metrics import render_metrics, serve
 from .mysql_physical import layout, program_for
 from .mysql_physical_test import restore_folder
@@ -246,6 +247,7 @@ def list_command(ctx: Ctx, remote: bool, as_json: bool) -> None:
         {
             "run_id": r.run_id,
             "type": r.type,
+            "incremental_of": r.parent_id,
             "status": "ok" if is_good(r) else ("damaged" if r.ok else r.status),
             "bytes": r.size_bytes,
             "databases": r.data.get("databases"),
@@ -258,8 +260,9 @@ def list_command(ctx: Ctx, remote: bool, as_json: bool) -> None:
         return
     for row in rows:
         names = ", ".join(row["databases"] or []) or ("encrypted" if row["encrypted"] else "")
+        kind = "changes" if row["incremental_of"] else row["type"]
         click.echo(
-            f"{row['run_id']}  {row['type']:<8}  {row['status']:<10}  "
+            f"{row['run_id']}  {kind:<8}  {row['status']:<10}  "
             f"{human_size(row['bytes']):>9}  {names}"
         )
     if not rows:
@@ -292,15 +295,18 @@ def verify(ctx: Ctx, run_id: str | None, all_runs: bool, remote: bool) -> None:
                 if is_good(r):
                     found = store.check_contents(r)
                 else:
-                    known = (r.data.get("verify") or {}).get("problems")
-                    found = known or r.data.get("errors") or [f"status is {r.status}"]
+                    known = (r.data.get("verify") or {}).get("problems") or r.data.get("errors")
+                    found = known or [r.broken or f"status is {r.status}"]
                 problems += [f"{r.run_id}: {p}" for p in found]
         else:
             # A run in progress saves the same manifests, so they take turns.
             with _storage(cfg):
                 targets = choose(_runs(cfg))
                 for r in targets:
-                    problems += [f"{r.run_id}: {p}" for p in verify_run(r)["problems"]]
+                    found = verify_run(r)["problems"]
+                    if r.broken and not found:
+                        found = [r.broken]
+                    problems += [f"{r.run_id}: {p}" for p in found]
     except RemoteError as exc:
         _fail(str(exc))
     ok = not problems
@@ -466,6 +472,11 @@ def restore(
     type=click.Path(path_type=Path, exists=True, file_okay=False),
     help="Folder with the server programs of the backup's version.",
 )
+@click.option(
+    "--work-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    help="Where the pieces of an incremental backup are unpacked (default: next to DATA_DIR).",
+)
 @from_option
 @force_option
 @pass_ctx
@@ -484,6 +495,7 @@ def restore_cluster_command(
     wal_dir: Path | None,
     binlog_dir: Path | None,
     bin_dir: Path | None,
+    work_dir: Path | None,
     folder: Path | None,
     force: bool,
 ) -> None:
@@ -495,10 +507,10 @@ def restore_cluster_command(
     """
     known = _choose_run(ctx, run_id, folder, "physical") if run_id or folder else None
     if (known.data.get("engine") if known else ctx.cfg.source.engine) in ("mysql", "mariadb"):
-        if mapping or to_lsn or to_name or timeline or pause or wal_dir:
+        if mapping or to_lsn or to_name or timeline or pause or wal_dir or work_dir:
             raise click.UsageError(
-                "--tablespace, --to-lsn, --to-name, --timeline, --pause and --wal-dir are for "
-                "PostgreSQL"
+                "--tablespace, --to-lsn, --to-name, --timeline, --pause, --wal-dir and --work-dir "
+                "are for PostgreSQL"
             )
         until = (
             _server_goal(to_time, to_position, to_latest)
@@ -526,8 +538,9 @@ def restore_cluster_command(
         tablespaces[oid] = Path(where)
     try:
         plan = None
-        if goal:
+        if goal or chosen.parent_id:
             bin_dir = bin_dir or (None if folder else _bin_dir(ctx.cfg))
+        if goal:
             covered = None if folder else covered_until(ctx.cfg)
             click.echo(f"looking for {goal} in the WAL after backup {chosen.run_id}")
             plan = plan_recovery(
@@ -538,7 +551,13 @@ def restore_cluster_command(
             for line in plan.lines:
                 click.echo(f"✓ {line}")
         lines = restore_cluster(
-            chosen, data_dir, tablespaces, force=force, plan=plan, bin_dir=bin_dir
+            chosen,
+            data_dir,
+            tablespaces,
+            force=force,
+            plan=plan,
+            bin_dir=bin_dir,
+            work_dir=work_dir,
         )
     except RestoreError as exc:
         _fail(str(exc))
@@ -816,6 +835,9 @@ def fetch(
     except (RemoteError, CryptoError, WalError, BinlogError, OSError) as exc:
         _fail(str(exc))
     click.echo(f"fetched and verified {fetched.run_id} in {fetched.path}")
+    if fetched.parent_id:
+        names = ", ".join(r.run_id for r in read_chain(fetched)[:-1])
+        click.echo(f"it holds only changes, so what it builds on is there as well: {names}")
     if wal:
         click.echo(f"fetched and verified {count} WAL file(s) in {folder}")
     if binlog:
@@ -875,7 +897,7 @@ def prune(ctx: Ctx, dry_run: bool, remote: bool) -> None:
 
 @main.command()
 @click.argument("run_id")
-@click.option("--force", is_flag=True, help="Even if it is the newest good backup.")
+@click.option("--force", is_flag=True, help="Even if it is the newest good one, or needed.")
 @click.confirmation_option(prompt="Delete this backup for good?")
 @pass_ctx
 def delete(ctx: Ctx, run_id: str, force: bool) -> None:
@@ -888,6 +910,12 @@ def delete(ctx: Ctx, run_id: str, force: bool) -> None:
             _fail(f"no backup {run_id}")
         if find_run(runs, None, found.type) is found and not force:
             _fail(f"{run_id} is the newest good {found.type} backup; --force deletes it anyway")
+        building = [r.run_id for r in runs if found in ancestors(r, runs)]
+        if building and not force:
+            _fail(
+                f"{', '.join(building)} cannot be restored without {run_id}; delete these first, "
+                "or use --force"
+            )
         try:
             delete_run(found)
         except OSError as exc:

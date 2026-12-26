@@ -53,6 +53,9 @@ Every file is compared with PostgreSQL's `backup_manifest`, then `pg_verifybacku
 If the cluster has extra tablespaces, the command names them and asks for a new folder for each:
 `--tablespace 16385=/mnt/fast/restored`.
 
+An [incremental backup](incremental.md) is put together with those it builds on. That needs room for
+about twice the server next to the new folder, or in another one that you choose with `--work-dir`.
+
 Before you start it:
 
 1. If the original server may still be running, set `archive_mode = off`, and check
@@ -130,3 +133,15 @@ pg_ctl -D data start
 If there are more archives such as `16385.tar.gz`, they are tablespaces. Unpack each into a new
 folder and write that folder into `data/tablespace_map` **before** the first start. The file names
 the original folders, and PostgreSQL would use those.
+
+If `manifest.json` has a line `incremental_of`, the backup holds only what has changed since that one.
+Unpack that one too, and so on until the one without this line. Then put them together, the full one
+first. `pg_combinebackup` has to be of the same major version as the server was:
+
+```bash
+for run in 2026-12-13T020000Z 2026-12-14T020000Z 2026-12-15T020000Z; do
+  mkdir -m 700 "part-$run" && tar -xzf "$run/base.tar.gz" -C "part-$run"
+  tar -xzf "$run/pg_wal.tar.gz" -C "part-$run/pg_wal" && cp "$run/backup_manifest" "part-$run/"
+done
+pg_combinebackup part-* -o data && pg_verifybackup data
+```

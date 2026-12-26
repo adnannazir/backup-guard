@@ -22,9 +22,10 @@ import psycopg
 
 from .config import Config
 from .durations import human_duration, human_size, parse_duration
+from .incremental import room_needed, unpack_any
 from .manifest import Run, from_iso, iso, utcnow
 from .moment import Snapshot, committed_after_all, compare, record_moment, stop_before
-from .physical import ArchiveError, point_tablespaces, tablespace_oid, unpack_cluster
+from .physical import ArchiveError, point_tablespaces, tablespace_oid
 from .physical_test import (
     TemporaryServer,
     check_can_run,
@@ -132,7 +133,7 @@ def _recover(
             f"a tablespace in {plan.tablespaces[0]} was created after backup {run.run_id}, and "
             "replay would create it there again; the next physical backup makes the test possible"
         )
-    unpack_cluster(run, data, tablespaces)
+    unpack_any(run, data, tablespaces, bin_dir=bin_dir, work_dir=root, sync=False, timeout=limit)
     if own := own_tablespaces(run, data, program):
         raise RestoreTestError(f"a tablespace in {own[0]} was created during the backup")
     point_tablespaces(data, tablespaces)
@@ -175,7 +176,7 @@ def run_recovery_test(cfg: Config, run: Run, arrival: float = ARRIVAL) -> dict[s
     work = rt.work_dir or cfg.backup.storage
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     remove_leftovers(work, cfg.backup.storage)
-    need = int(run.data.get("cluster_bytes", 0) * 1.2) + 512 * 1024**2
+    need = int(room_needed(run) * 1.2) + 512 * 1024**2
     if (free := shutil.disk_usage(work).free) < need:
         raise RestoreTestError(
             f"recovery needs about {human_size(need)} in {work}, {human_size(free)} is free"

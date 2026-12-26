@@ -10,7 +10,17 @@ from . import binlog
 from .config import Config
 from .durations import human_duration, human_size, parse_duration
 from .lock import is_locked
-from .manifest import Run, from_iso, is_good, iso, list_runs, load_state, utcnow
+from .manifest import (
+    Run,
+    from_iso,
+    is_good,
+    is_intact,
+    iso,
+    link_chains,
+    list_runs,
+    load_state,
+    utcnow,
+)
 from .mysql_recovery import consistent_at as mysql_consistent_at
 from .recovery import consistent_at
 from .retention import CLOCK_TOLERANCE
@@ -282,14 +292,19 @@ def _kind_problems(cfg: Config, health: KindHealth, now: datetime) -> list[str]:
     if health.last_run and not is_good(health.last_run):
         run = health.last_run
         verify = run.data.get("verify") or {}
-        reasons = run.data.get("errors") or verify.get("problems") or [run.status]
+        reasons = run.data.get("errors") or verify.get("problems") or [run.broken or run.status]
         problems.append(
             f"newest {name}run {run.run_id} is not good: {'; '.join(dict.fromkeys(reasons[:2]))}"
         )
+    there = {r.run_id for r in health.runs}
     for run in health.runs:
-        if run is not health.last_run and run.ok and not is_good(run):
+        if run is health.last_run or not run.ok or is_good(run):
+            continue
+        if not is_intact(run):
             why = (run.data["verify"].get("problems") or ["failed verification"])[0]
             problems.append(f"{name}run {run.run_id} failed verification: {why}")
+        elif run.parent_id not in there:  # otherwise, the one it builds on has its own line
+            problems.append(f"{name}run {run.run_id} cannot be restored: {run.broken}")
 
     options = test_options(cfg, kind)
     if options and options.enabled:
@@ -480,8 +495,9 @@ def _vanished_databases(cfg: Config, runs: list[Run]) -> list[str]:
 def mark_missing_files(runs: list[Run]) -> None:
     """Treat runs with missing or short files as damaged, without writing that down."""
     for run in runs:
-        if is_good(run) and (problems := run.quick_problems()):
+        if is_intact(run) and (problems := run.quick_problems()):
             run.data["verify"] = {"ok": False, "problems": problems}
+    link_chains(runs)
 
 
 def check_health(cfg: Config, now: datetime | None = None) -> Health:

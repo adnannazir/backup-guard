@@ -146,7 +146,8 @@ backup-guard looks for this in the WAL first and refuses. Take a new physical ba
 The WAL is packed with fast gzip, and kept from the start of the oldest physical backup that you keep.
 So `physical.retention` decides how far back you can go and how much space that takes. A busy server
 can write more WAL in a week than it has data: look at `pg_stat_wal`, or at the size that `status`
-shows after a day. More frequent physical backups make recovery faster.
+shows after a day. More frequent physical backups make recovery faster, and
+[incremental ones](incremental.md) make that cheap.
 
 For very large or very busy servers, [pgBackRest](https://pgbackrest.org) is the better choice: it
 receives and replays WAL in parallel.

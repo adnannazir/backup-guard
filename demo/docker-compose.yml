@@ -10,7 +10,8 @@ name: backup-guard-demo
 
 services:
   source-db:
-    image: postgres:16-bookworm
+    image: postgres:17-bookworm
+    command: -c summarize_wal=on   # for incremental backups
     environment:
       POSTGRES_DB: shop
       POSTGRES_PASSWORD: demo-source-password
@@ -25,7 +26,7 @@ services:
       retries: 40
 
   scratch-db:
-    image: postgres:16-bookworm
+    image: postgres:17-bookworm
     environment:
       POSTGRES_PASSWORD: demo-scratch-password
     healthcheck:
@@ -43,7 +44,7 @@ services:
     build:
       context: ..
       args:
-        PG_MAJOR: "16"
+        PG_MAJOR: "17"
     environment:
       SOURCE_PASSWORD: demo-source-password
       SCRATCH_PASSWORD: demo-scratch-password

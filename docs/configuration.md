@@ -70,6 +70,7 @@ Leave the section out to take none. `physical: {}` turns it on with the defaults
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `every` | `1w` | `run` takes one when the last good one is this old |
+| `full_every` | always | PostgreSQL 17 or newer: copy everything only this often, and in between [only what has changed](incremental.md) |
 | `compress` | `6` | gzip level, `0` for none |
 | `checkpoint` | `spread` | PostgreSQL only. `fast` starts at once, with a burst of writes on the server |
 | `max_rate` | none | Limit per second, e.g. `50M`. Not for MariaDB |
@@ -88,8 +89,8 @@ For PostgreSQL, the user needs the `REPLICATION` attribute, a `replication` line
 | --- | --- | --- |
 | `enabled` | `true` | Needs the server programs of the same major version on this machine |
 | `every` | `1w` | |
-| `work_dir` | the storage folder | Where the copy is unpacked, and where MySQL and MariaDB are copied to at first. Needs room for the uncompressed server |
-| `bin_dir` | found by itself | Folder with `postgres`, `pg_ctl`, `pg_verifybackup`, `pg_checksums`, `pg_controldata` and `pg_waldump`; or with `mysqld`; or with `mariadbd` and `mariadb-backup` |
+| `work_dir` | the storage folder | Where the copy is unpacked, and where MySQL and MariaDB are copied to at first. Needs room for the uncompressed server, and for twice as much with `full_every` |
+| `bin_dir` | found by itself | Folder with `postgres`, `pg_ctl`, `pg_verifybackup`, `pg_checksums`, `pg_controldata`, `pg_waldump` and, with `full_every`, `pg_combinebackup`; or with `mysqld`; or with `mariadbd` and `mariadb-backup` |
 | `start_timeout` | `30m` | Time allowed for the copy to open, with the WAL that it replays |
 | `timeout` | `1d` | Limit for each checking program, or for checking all tables of MySQL or MariaDB |
 | `checks` | `[]` | SQL checks, as below |
