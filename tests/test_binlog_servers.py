@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import threading
 import time
-from datetime import timedelta, timezone
+from datetime import timedelta
 
 import pymysql
 import pytest
@@ -34,16 +34,17 @@ from backup_guard.crypto import generate_key, keyring
 from backup_guard.cycle import do_restore_test
 from backup_guard.doctor import examine
 from backup_guard.manifest import list_runs, utcnow
-from backup_guard.mysql import MySQL
 from backup_guard.mysql_recovery_test import run_recovery_test
-from backup_guard.mysqltools import SYSTEM_DATABASES, query, quote
+from backup_guard.mysqltools import SYSTEM_DATABASES, query, quote, utc_now
 from backup_guard.report import render_html
+from backup_guard.restore_test import run_restore_test
 from backup_guard.retention import delete_run
 from backup_guard.status import check_health
 from backup_guard.verify import verify_run
 
 from . import mysql_servers
 from .conftest import files_with
+from .mysql_servers import count_to
 from .test_remote import config as bucket_config
 from .test_remote import keys, needs_s3, remote  # noqa: F401
 
@@ -54,7 +55,15 @@ pytestmark = pytest.mark.mysql
 def _pair():
     source = mysql_servers.Server(mysql_servers.SOURCE)
     source.run("set global log_bin_trust_function_creators = 1", "set global binlog_format = ROW")
-    return source, mysql_servers.Server(mysql_servers.SCRATCH)
+    scratch = mysql_servers.Server(mysql_servers.SCRATCH)
+    for server in (source, scratch):  # so that new programs can pass on all names
+        if not server.mariadb and server.number < (8, 0):
+            server.run(
+                "set global character_set_client = utf8mb4",
+                "set global character_set_connection = utf8mb4",
+                "set global character_set_results = utf8mb4",
+            )
+    return source, scratch
 
 
 def _empty(server) -> None:
@@ -139,7 +148,7 @@ def receiving(cfg, source):
 
 def _definition(conn, what: str, database: str, name: str) -> str:
     row = query(conn, f"show create {what} {quote(database)}.{quote(name)}")[0]
-    text = next(str(value) for value in row[1:] if "CREATE" in str(value).upper())
+    text = next(str(value) for value in row[1:] if "CREATE " in str(value).upper())
     # Numbers that were taken and never used are not in the log.
     return re.sub(r" AUTO_INCREMENT=\d+", "", " ".join(text.split()))
 
@@ -190,15 +199,11 @@ def difference(one: dict, other: dict) -> list[str]:
     return [f"{k}: {str(one.get(k))[:300]} / {str(other.get(k))[:300]}" for k in off]
 
 
-def now_on(conn):
-    return query(conn, "select utc_timestamp(6)")[0][0].replace(tzinfo=timezone.utc)
-
-
 def moment(source) -> tuple[Goal, Goal, dict]:
     """(the time, the position, what the server holds) of a moment in which nothing happens."""
     time.sleep(1.2)  # MariaDB has only seconds
     with source.connect() as conn:
-        at, position = now_on(conn), server_position(conn)
+        at, position = utc_now(conn), server_position(conn)
     state = state_of(source)
     time.sleep(1.2)
     return Goal(time=at), Goal(position=position), state
@@ -360,7 +365,7 @@ def play(source, database: str, text: str) -> None:
         for statement in statements(text):
             if "exists_not_there" in statement:
                 continue
-            query(conn, statement)
+            query(conn, source.adapt(statement))
 
 
 @pytest.fixture
@@ -371,27 +376,6 @@ def shops(source):
         play(source, name, SHOP)
     source.run(f"create view one.over_there as select id from {quote(ODD)}.customers")
     return names
-
-
-@pytest.fixture(autouse=True)
-def _positions(source, request):
-    """Programs that are too new for the server cannot tell the position of a dump."""
-    with source.connect() as conn:
-        problem = MySQL()._too_new(conn) if not source.mariadb else None
-    if request.node.get_closest_marker("too_new"):
-        if not problem:
-            pytest.skip("this mysqldump fits the server")
-    elif problem:
-        pytest.skip(problem)
-
-
-@pytest.mark.too_new
-def test_programs_that_are_too_new(cfg, source, shops, receiving):
-    """The backup is made all the same, and everybody is told that nothing can follow it."""
-    run = run_backup(cfg)
-    assert run.ok and not run.data.get("binlog")
-    assert "does not know its position" in check_health(cfg).problems[0]
-    assert [text for good, text in examine(cfg) if not good and "too new" in text]
 
 
 def test_recovery_to_several_moments(cfg, source, scratch, receiving, shops):
@@ -425,6 +409,72 @@ def test_recovery_to_several_moments(cfg, source, scratch, receiving, shops):
         for goal in (to_time, to_position):
             assert difference(recover_to(cfg, run, goal, scratch), expected) == []
     assert difference(recover_to(cfg, run, Goal(), scratch), moments[-1][2]) == []
+
+
+def test_moving_to_a_newer_server(cfg, source, scratch, receiving, shops):
+    """Definitions look different there, but the rows are the same."""
+    if source.number == scratch.number:
+        pytest.skip("both servers have the same version")
+    run = run_backup(cfg)
+    assert run.ok, run.data["errors"]
+    assert run_restore_test(cfg, run)["ok"]
+    moments = []
+    for number, text in enumerate(LATER):
+        for name in shops:
+            play(source, name, text)
+        source.run(
+            f"create table one.plain{number}"
+            " (a varchar(5) character set utf8mb4, t timestamp, u timestamp null)"
+        )
+        moments.append(moment(source))
+    with source.connect() as conn:
+        receiving.wait_for(server_position(conn))
+
+    def rows(state):
+        return {key: value for key, value in state.items() if "rows" in key}
+
+    for _, goal, expected in moments:
+        found = recover_to(cfg, run, goal, scratch)
+        assert found.keys() == expected.keys()
+        assert difference(rows(found), rows(expected)) == []
+        # MySQL 8.0 would choose something else for both, if nobody told it.
+        assert "utf8mb4_0900" not in found["one", "plain0", "definition"]
+        assert "ON UPDATE" in found["one", "plain0", "definition"]
+
+
+def test_a_busy_server_is_not_held_up(cfg, source, receiving, shops):
+    """A statement that waits for a row must not make everybody else wait for the backup."""
+    runs, waited = [], []
+    backup = threading.Thread(target=lambda: runs.append(run_backup(cfg)))
+    change = "update one.kinds set y = 2020 where id = 1"
+    blocked = threading.Thread(target=lambda: source.run(change))
+    with source.connect() as holder:
+        query(holder, "begin")
+        query(holder, change)
+        blocked.start()
+        time.sleep(0.5)
+        backup.start()
+        for _ in range(12):
+            began = time.monotonic()
+            source.run("select count(*) from one.kinds")
+            waited.append(time.monotonic() - began)
+            time.sleep(0.5)
+        query(holder, "commit")
+    blocked.join()
+    backup.join()
+    assert max(waited) < 4, waited
+    assert runs[0].ok and not binlog.unplaced(runs[0]), runs[0].data["errors"]
+
+
+def test_a_lock_that_is_held_too_long(cfg, source, shops, receiving, monkeypatch, caplog):
+    """When mysqldump is slow to connect, the backup goes on without a position."""
+    if source.mariadb:
+        pytest.skip("it needs no lock")
+    monkeypatch.setattr("backup_guard.mysql.LOCK_HELD", 0.001)
+    run = run_backup(cfg)
+    assert run.ok and len(binlog.unplaced(run)) == 2
+    assert "does not know its position" in caplog.text
+    source.run("insert into one.no_key values (7, 'goes on')")
 
 
 def test_the_weekly_test(cfg, source, scratch, receiving, shops):
@@ -505,10 +555,18 @@ def test_transactions_of_a_transaction_manager(cfg, source, scratch, receiving, 
     try:
         play_and_recover(cfg, source, scratch, receiving, work)
     finally:
-        source.run("xa rollback 'never committed'")
+        if outlive_their_session(source):
+            source.run("xa rollback 'never committed'")
+
+
+def outlive_their_session(server) -> bool:
+    """Before 5.7, MySQL gives up a prepared XA transaction when its connection ends."""
+    return server.mariadb or server.number >= (5, 7)
 
 
 def test_prepared_before_the_backup(cfg, source, scratch, receiving, shops):
+    if not outlive_their_session(source):
+        pytest.skip("there are no such transactions on this server")
     with source.connect("one") as conn:
         query(conn, "xa start 'early'")
         query(conn, "insert into no_key values (5, 'early')")
@@ -565,20 +623,26 @@ def test_big_and_compressed(cfg, source, scratch, receiving, shops, monkeypatch)
         with source.connect("one") as conn:
             for name in names:
                 value = "'PARTIAL_JSON'" if "options" in name else 1
+                if not source.mariadb and source.number < (8, 0):
+                    continue
                 try:
                     query(conn, f"set session {name} = {value}")
                 except conn.Error:  # MariaDB has it for the server only
                     query(conn, f"set global {name} = {value}")
-            query(conn, "insert into kinds (id, b) values (2, %s)", os.urandom(20_000_000))
+            size = 20_000_000 if source.mariadb or source.number >= (5, 7) else 1_000_000
+            query(conn, "insert into kinds (id, b) values (2, %s)", os.urandom(size))
             query(conn, "insert into kinds (id, t) values (3, repeat('compress me ', 5000))")
-            query(conn, "create table many (id int primary key, a varchar(200), j json)")
+            many = "create table many (id int primary key, a varchar(200), j json)"
+            query(conn, source.adapt(many))
             query(
                 conn,
-                "insert into many with recursive g (n) as (select 1 union all select n + 1 from g"
-                " where n < 900) select a.n * 1000 + b.n, repeat('x', 100),"
-                ' \'{"a": [1, 2, 3], "b": "text"}\' from g a, g b where a.n < 60',
+                "insert into many select a.n * 1000 + b.n, repeat('x', 100),"
+                f" %s from {count_to(59)} a, {count_to(900)} b",
+                '{"a": [1, 2, 3], "b": "text"}',
             )
-            query(conn, "update many set a = concat('y', id), j = json_set(j, '$.a', id)")
+            query(conn, "update many set a = concat('y', id)")
+            if source.mariadb or source.number >= (5, 7):
+                query(conn, "update many set j = json_set(j, '$.a', id)")
             query(conn, "delete from many where id % 3 = 0")
             query(conn, "alter table many add column more int default 5")
 
@@ -596,7 +660,7 @@ def test_other_settings_of_a_session(cfg, source, scratch, receiving, shops):
         with source.connect("one") as conn:
             if source.mariadb:
                 query(conn, "set session binlog_alter_two_phase = 1")
-            elif query(conn, "select @@global.gtid_mode")[0][0] == "ON":
+            elif source.number >= (8, 3) and query(conn, "select @@global.gtid_mode")[0][0] == "ON":
                 query(conn, "set session gtid_next = 'AUTOMATIC:tagged'")
             query(conn, "alter table customers add column two int, add index (two)")
             query(conn, "insert into customers (name, two) values ('two phases', 2)")
@@ -610,7 +674,7 @@ def test_other_settings_of_a_session(cfg, source, scratch, receiving, shops):
             query(conn, "create table not_yet (id int primary key)")
             query(conn, "set session auto_increment_increment = 5, auto_increment_offset = 3")
             query(conn, "alter table no_key add column id int auto_increment primary key")
-            query(conn, "create or replace view later as select now(6) as n, 'ü' as u")
+            query(conn, source.adapt("create view later as select now(6) as n, 'ü' as u"))
         # Text in the character set of an old program.
         with source.endpoint.connect("one") as conn:
             query(conn, "set names latin1")
@@ -856,10 +920,16 @@ def test_damage_is_found(cfg, source, scratch, shops, receiving):
     folder = archive_of(cfg)
     number = binlog.run_mark(run).position.number
     piece = binlog.all_series(folder)[0].files[number + 1][0].path
-    raw = bytearray(gzip.decompress(piece.read_bytes()))
-    raw[-20] ^= 1
-    piece.write_bytes(gzip.compress(bytes(raw)))
-    assert "does not match its checksum" in binlog.check_archive(folder)[0]
+    if source.mariadb or source.number >= (5, 6):
+        raw = bytearray(gzip.decompress(piece.read_bytes()))
+        raw[-20] ^= 1
+        piece.write_bytes(gzip.compress(bytes(raw)))
+        assert "does not match its checksum" in binlog.check_archive(folder)[0]
+    else:  # there are no checksums in its log, but gzip has one
+        raw = bytearray(piece.read_bytes())
+        raw[-20] ^= 1
+        piece.write_bytes(raw)
+        assert "damaged" in binlog.check_archive(folder)[0]
     assert piece.name.removesuffix(".gz").rpartition(".")[0] in check_health(cfg).wal.missing
     with pytest.raises(binlog.BinlogError, match="cannot be used"):
         recover_to(cfg, run, Goal(time=utcnow()), scratch)
@@ -957,7 +1027,9 @@ def test_everything_from_the_command_line(
 def test_a_backup_user_with_few_rights(cfg, source, scratch, shops, tmp_path, monkeypatch):
     monitor = "binlog monitor" if source.mariadb else "replication client"
     user = "few_rights"
-    source.run(f"drop user if exists {user}", f"create user {user} identified by 'x-P4ssw0rd-x'")
+    if (user,) in source.run("select user from mysql.user"):
+        source.run(f"drop user {user}")
+    source.run(f"create user {user} identified by 'x-P4ssw0rd-x'")
     rights = f"select, show view, trigger, event, process, {'reload, ' * (not source.mariadb)}"
     monkeypatch.setenv("FEW_RIGHTS", "x-P4ssw0rd-x")
     data = cfg.model_dump(mode="json", exclude_defaults=True)

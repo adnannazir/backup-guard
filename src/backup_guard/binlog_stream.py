@@ -20,13 +20,14 @@ from .binlog import (
     BinlogError,
     Mark,
     Position,
-    mariadb_name,
+    address_name,
+    checks_itself,
     read_event,
     split_header,
     uses_checksums,
 )
 from .config import SourceConfig
-from .mysqltools import Endpoint, query, source_endpoint
+from .mysqltools import Endpoint, older, query, server_version, source_endpoint
 
 _DUMP = 0x12  # COM_BINLOG_DUMP
 _NOTHING_MORE = 1  # flags: end when everything has been sent, instead of waiting for more
@@ -70,22 +71,19 @@ def _one(conn: Any, variable: str, default: object = None) -> Any:
 
 def server_position(conn: Any) -> Position | None:
     """Where the server is writing now."""
-    info = conn.get_server_info()
-    mariadb = "MariaDB" in info
-    major, minor = (int(part) for part in info.split("-")[0].split(".")[:2])
-    old = mariadb or (major, minor) < (8, 4)
+    old = server_version(conn) is None or older(conn, 8, 4)
     rows = query(conn, "show master status" if old else "show binary log status")
     return Position.of(rows[0][0], int(rows[0][1])) if rows else None
 
 
 def look_at(conn: Any, source: SourceConfig) -> ServerLog:
-    mariadb = "MariaDB" in conn.get_server_info()
+    mariadb = server_version(conn) is None
     enabled = _one(conn, "log_bin") == "ON"
     keep = _one(conn, "binlog_expire_logs_seconds")
-    if keep is None:  # MariaDB before 10.6
+    if keep is None:  # MariaDB before 10.6, and MySQL before 8.0
         keep = float(_one(conn, "expire_logs_days", 0)) * 86400
     return ServerLog(
-        server=mariadb_name(source.key) if mariadb else _one(conn, "server_uuid"),
+        server=(not mariadb and _one(conn, "server_uuid")) or address_name(source.key),
         mariadb=mariadb,
         format=_one(conn, "binlog_format", "ROW"),
         keep_seconds=int(float(keep)),
@@ -147,7 +145,8 @@ class Stream:
                     continue  # sent before anything else, but not from this position
             if kind == START_ENCRYPTION:
                 raise BinlogError("the server encrypts its binary log, which is not supported")
-            read_event(raw, known or kind == FORMAT, Position.of(self.file, self._at))
+            checksum = checks_itself(raw) if kind == FORMAT else known
+            read_event(raw, checksum, Position.of(self.file, self._at))
             at, self._at = self._at, self._at + len(raw)
             if end and end != self._at & 0xFFFFFFFF:
                 raise BinlogError(

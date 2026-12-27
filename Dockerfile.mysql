@@ -5,6 +5,7 @@
 # dumps alone, a newer one will do.
 #   docker build -f Dockerfile.mysql --build-arg CLIENT=mysql:8.4 -t backup-guard:mysql .
 #   docker build -f Dockerfile.mysql --build-arg CLIENT=mariadb:11.8 -t backup-guard:mariadb .
+# From mysql:5.7, it takes the clients only, and keeps the old libraries that they need to themselves.
 # Ready images: ghcr.io/adnannazir/backup-guard, made from docker-bake.hcl
 ARG CLIENT=mysql:8.4
 ARG PYTHON_VERSION=3.12
@@ -17,6 +18,19 @@ RUN set -e; mkdir -p /out/usr/local/bin /out/usr/local/lib /out/usr/local/share/
       server=/usr/sbin/mariadbd; share=/usr/share/mariadb; \
       [ -d $share/english ] || share=/usr/share/mysql; \
       cp --parents /usr/lib/mysql/plugin/*.so /out; \
+    elif [ ! -d /usr/lib64/mysql/private ]; then \
+      own=/opt/mysql-old; mkdir -p /out$own/lib; \
+      cp mysql mysqldump /out$own/; \
+      cp /usr/share/doc/mysql-community-server-minimal-*/LICENSE \
+        /out/usr/local/share/doc/database-client/; \
+      cp -L $(ldd mysql mysqldump | awk '$3 ~ /^\// && !/lib(c|m|dl|rt|pthread|resolv|stdc|gcc_s)[.+_-]/ \
+        {print $3}' | sort -u) /out$own/lib/; \
+      for name in mysql mysqldump; do \
+        printf '#!/bin/sh\nLD_LIBRARY_PATH=%s/lib exec %s/%s "$@"\n' $own $own $name \
+          > /out/usr/local/bin/$name; \
+        chmod 755 /out/usr/local/bin/$name; \
+      done; \
+      exit 0; \
     else \
       set -- mysql mysqldump; licence=/usr/share/doc/mysql-community-server-minimal/LICENSE; \
       server=/usr/sbin/mysqld; share=$(ls -d /usr/share/mysql-[0-9]*); \

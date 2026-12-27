@@ -347,7 +347,8 @@ def replay(plan: Plan, server: Endpoint) -> Recovered:
 
 def _replay(plan: Plan, server: Endpoint, before_create: Callable[[str], None]) -> Recovered:
     with server.connect() as conn:
-        sink = ServerSink(conn, plan.mariadb, before_create)
+        explicit = bool(plan.info.get("explicit_timestamps"))
+        sink = ServerSink(conn, plan.mariadb, before_create, explicit)
         stop = Goal(position=plan.found.end or plan.start)
         try:
             result = Replayer(plan.series, plan.selection(), sink, plan.mariadb).run(

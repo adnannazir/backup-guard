@@ -99,6 +99,7 @@ class Opened(mysql_servers.Server):
     def __init__(self, server: LocalServer) -> None:
         self.endpoint = server.endpoint
         self.mariadb = server.program.mariadb
+        self.number = server.program.version[:2]
 
 
 @contextmanager

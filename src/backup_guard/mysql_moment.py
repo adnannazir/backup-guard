@@ -8,8 +8,6 @@ read the position; mysqldump does the same for every backup that has to know whe
 from __future__ import annotations
 
 import logging
-import time
-from datetime import timezone
 from typing import Any
 
 from .binlog import Position
@@ -18,15 +16,13 @@ from .config import Config
 from .manifest import iso, save_state
 from .mysql import (
     _TRANSACTIONAL,
-    LOCK_ATTEMPTS,
-    LOCK_WITHIN,
     _lock_timeout,
     explain,
     list_tables,
-    lock_pause,
     mysql_errors,
+    read_lock,
 )
-from .mysqltools import SYSTEM_DATABASES, Endpoint, query, quote
+from .mysqltools import SYSTEM_DATABASES, Endpoint, query, quote, utc_now
 
 log = logging.getLogger(__name__)
 
@@ -71,26 +67,13 @@ def _open_snapshot(conn: Any, cfg: Config, mariadb: bool) -> Position:
         if file := lowered.get("binlog_snapshot_file"):
             return Position.of(file, int(lowered["binlog_snapshot_position"]))
         query(conn, "rollback")
-    _read_lock(conn)
+    read_lock(conn)
     query(conn, _lock_timeout(cfg))
     try:
         query(conn, "start transaction with consistent snapshot")
         return server_position(conn)
     finally:
         query(conn, "unlock tables")
-
-
-def _read_lock(conn: Any) -> None:
-    """Nobody may wait for this longer than a second: see _write_dump_in_peace()."""
-    query(conn, f"set session lock_wait_timeout = {int(LOCK_WITHIN)}")
-    for attempt in range(LOCK_ATTEMPTS):
-        try:
-            query(conn, "flush tables with read lock")
-            return
-        except mysql_errors() as exc:
-            if exc.args[0] != 1205 or attempt == LOCK_ATTEMPTS - 1:
-                raise
-        time.sleep(lock_pause(attempt))
 
 
 def record_moment(cfg: Config, source: Endpoint, databases: list[str]) -> dict[str, Any]:
@@ -100,9 +83,9 @@ def record_moment(cfg: Config, source: Endpoint, databases: list[str]) -> dict[s
         prepare(conn)
         query(conn, "set session transaction isolation level repeatable read")
         position = _open_snapshot(conn, cfg, source.mariadb)
-        now = query(conn, "select utc_timestamp(6)")[0][0]
+        now = utc_now(conn)
         moment: dict[str, Any] = {
-            "at": iso(now.replace(tzinfo=timezone.utc)),
+            "at": iso(now),
             "file": position.file,
             "position": position.offset,
             "databases": {},

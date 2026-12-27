@@ -16,6 +16,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 from urllib.parse import unquote, urlsplit
@@ -27,6 +28,9 @@ from .tools import ToolError, find_tool, password_from
 log = logging.getLogger(__name__)
 
 SYSTEM_DATABASES = ("information_schema", "performance_schema", "mysql", "sys", "ndbinfo")
+
+# They can say how a connection is secured, and older ones cannot. Servers may be older than that.
+OLDEST_PROGRAMS = (5, 7)
 
 _KEYS = {"host", "port", "user", "password", "sslmode", "ssl_ca"}
 _SSL_MODES = {
@@ -86,7 +90,8 @@ class Endpoint:
         if not self.mariadb:
             lines.append(f"ssl-mode={_SSL_MODES[self.sslmode or 'prefer']}")
             if not verify:  # lets the password be sent encrypted on a connection without TLS
-                lines.append("get-server-public-key")
+                # "loose", because the programs of MySQL before 5.7.23 do not know it.
+                lines.append("loose-get-server-public-key")
         elif self.sslmode == "disable":
             lines.append("skip-ssl")
         else:
@@ -122,20 +127,30 @@ class Endpoint:
             if self.host.startswith("/")
             else {"host": self.host, "port": self.port}
         )
-        conn = pymysql.connect(
-            **where,
-            **ssl,
-            user=self.user,
-            password=self.password,
-            database=database,
-            charset="utf8mb4",
-            autocommit=True,
-            connect_timeout=15,
-            program_name="backup-guard",
-        )
+        try:
+            conn = pymysql.connect(
+                **where,
+                **ssl,
+                user=self.user,
+                password=self.password,
+                database=database,
+                charset="utf8mb4",
+                autocommit=True,
+                connect_timeout=15,
+                program_name="backup-guard",
+            )
+        except pymysql.err.OperationalError as exc:
+            if not re.search(r"(?i)wrong.version|unsupported.protocol", str(exc)):
+                raise
+            raise ToolError(
+                f"{self.host}:{self.port} speaks only an old kind of TLS that is no longer safe. "
+                "Set sslmode to disable, and use a network that you trust"
+            ) from exc
         try:
             # Long statements must not be cut short by a limit that is meant for applications.
-            query(conn, no_limit(mariadb="MariaDB" in conn.get_server_info()))
+            version = server_version(conn)
+            if version is None or version >= (5, 7, 8):  # there was no limit before
+                query(conn, no_limit(mariadb=version is None))
             yield conn
         finally:
             try:
@@ -146,6 +161,30 @@ class Endpoint:
 
 def no_limit(mariadb: bool) -> str:
     return f"set session {'max_statement_time' if mariadb else 'max_execution_time'} = 0"
+
+
+def server_version(conn: Any) -> tuple[int, ...] | None:
+    """All three numbers of a MySQL server. None for MariaDB, which has other numbers."""
+    text = conn.get_server_info()
+    if "MariaDB" in text:
+        return None
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", text)
+    if not match:
+        raise ToolError(f"cannot read the server version {text!r}")
+    return tuple(int(part) for part in match.groups())
+
+
+def older(conn: Any, *version: int) -> bool:
+    """Whether this is a MySQL server from before that version."""
+    found = server_version(conn)
+    return found is not None and found < version
+
+
+def utc_now(conn: Any) -> datetime:
+    """The clock of the server."""
+    digits = "" if older(conn, 5, 6, 4) else "6"  # whole seconds only
+    now = query(conn, f"select utc_timestamp({digits})")[0][0]
+    return now.replace(tzinfo=timezone.utc)
 
 
 def _driver() -> Any:
@@ -253,7 +292,13 @@ def program_version(path: str, mariadb: bool) -> tuple[int, int]:
     match = re.search(pattern, out)
     if not match:
         raise ToolError(f"cannot read version of {name}: {out!r}")
-    return parse_version(match[1])
+    version = parse_version(match[1])
+    if not mariadb and version < OLDEST_PROGRAMS:
+        raise ToolError(
+            f"{name} {match[1]} is too old; use the programs of MySQL 8.0, which work with every "
+            "older server as well"
+        )
+    return version
 
 
 @contextmanager

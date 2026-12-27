@@ -63,7 +63,11 @@ WRITE_ROWS = 30
 class Log:
     """Writes events like a server would, through the receiver's Writer."""
 
-    def __init__(self, folder: Path, file: str = "binlog.000001", began: int = T0) -> None:
+    def __init__(
+        self, folder: Path, file: str = "binlog.000001", began: int = T0, version: str = "8.4.0"
+    ) -> None:
+        self.version = version
+        self.checksum = not version.startswith("5.5")
         self.writer = Writer(folder / binlog.series_name(began), 1)
         self.now = began
         self.open(file)
@@ -73,13 +77,14 @@ class Log:
             self.writer.begin(file)
         else:
             self.writer.go_on(Position.of(file, 4))
-        body = struct.pack("<H", 4) + b"8.4.0".ljust(50, b"\0") + bytes(4) + b"\x13" + bytes(30)
-        self.add(FORMAT, body + b"\x01")
+        version = self.version.encode().ljust(50, b"\0")
+        body = struct.pack("<H", 4) + version + bytes(4) + b"\x13" + bytes(30)
+        self.add(FORMAT, body + b"\x01" * self.checksum)
 
     def add(self, kind: int, body: bytes, flags: int = 0) -> Position:
         event = Event(kind, self.now, 1, flags, 0, body)
-        event.end = self.writer.offset + len(event.packed(True))
-        self.writer.add(event.packed(True))
+        event.end = self.writer.offset + len(event.packed(self.checksum))
+        self.writer.add(event.packed(self.checksum))
         return self.here
 
     @property
@@ -334,6 +339,53 @@ def test_each_database_has_its_own_beginning(folder):
     assert found.transactions == 2
     # One transaction with one row for shop, and one with a row for both, sent together.
     assert notes.seen == ["rows 3", "commit", "commit"]
+
+
+@pytest.mark.parametrize("version", ["5.7.44-log", "5.6.51", "5.5.62-log"])
+def test_goals_in_an_old_log(folder, version):
+    """Before 8.0, only the end of a transaction says when it was committed."""
+    log = Log(folder, version=version)
+    announced = version.startswith("5.7")
+
+    def begin():
+        if announced:
+            log.add(GTID, bytes(25) + b"\x02" + bytes(16))
+
+    start = log.here
+    begin()
+    log.query("BEGIN")
+    log.rows("shop", 5)
+    log.now += 10  # it took that long
+    log.commit()
+    second = log.here
+    begin()
+    log.query("create table more (id int)", "shop")
+    log.now += 1
+    begin()
+    log.query("BEGIN")
+    log.rows("shop", 6)
+    log.query("COMMIT")
+    end = log.here
+    series = log.close()
+
+    def look(sink=None, **goal):
+        return replay(series, {"shop": start}, Goal(**goal), sink)
+
+    began = datetime.fromtimestamp(T0, timezone.utc)
+    # Within a second, nobody can tell what was first.
+    for seconds, transactions in ((9, 0), (10, 0), (11, 1)):
+        found = look(time=began + timedelta(seconds=seconds, microseconds=5))
+        assert (found.transactions, found.statements, found.found) == (transactions, 0, True)
+    assert look(time=began + timedelta(seconds=11)).end == second
+    whole = look(time=began + timedelta(seconds=20))
+    assert (whole.transactions, whole.statements, whole.found) == (3, 1, False)
+    assert whole.end == end and whole.last[0] == began + timedelta(seconds=12)
+    notes = Notes()
+    assert look(notes, position=second).transactions == 1
+    assert notes.seen == ["rows 1", "commit", "commit"]
+    with pytest.raises(BinlogError, match="in the middle"):
+        look(position=Position.of(second.file, second.offset - 3))
+    assert binlog.check_archive(folder) == []
 
 
 def test_goals(folder):

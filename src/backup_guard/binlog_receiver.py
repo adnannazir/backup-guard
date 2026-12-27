@@ -46,9 +46,9 @@ from .config import Config, ConfigError
 from .crypto import SUFFIX, CryptoError, NoKey, is_sealed
 from .durations import parse_duration
 from .engine import engine_for
-from .manifest import from_iso, fsync_path, is_good, iso, list_runs, utcnow
+from .manifest import fsync_path, is_good, iso, list_runs, utcnow
 from .mysql import explain, mysql_errors
-from .mysqltools import query, source_endpoint
+from .mysqltools import source_endpoint, utc_now
 from .receiver import MEASURE_EVERY, Receiver, receiver_lock
 from .remote import BinlogStore, RemoteError
 from .sealed import Sealer, seal_log_file, sealer_for
@@ -339,12 +339,12 @@ class BinlogReceiver(Receiver):
         When we have passed the position that the server had at some earlier moment, then all
         transactions up to that moment are on our disk.
         """
-        now = query(conn, "select utc_timestamp(6)")[0][0]
+        now = utc_now(conn)
         position = server_position(conn)
         if position is None:
             return
         reached = Position.of(file, offset)
-        here = (from_iso(f"{now.isoformat()}+00:00") - _COMMIT_DELAY, utcnow(), position)
+        here = (now - _COMMIT_DELAY, utcnow(), position)
         news: dict[str, object] = {"error": None, "position": str(reached)}
         if reached.number == position.number:
             news["behind_bytes"] = max(0, position.offset - reached.offset)

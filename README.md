@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml)
 ![PostgreSQL 14 to 19](https://img.shields.io/badge/PostgreSQL-14%20to%2019-336791)
-![MySQL 8.0 to 26.10](https://img.shields.io/badge/MySQL-8.0%20to%2026.10-00758f)
+![MySQL 5.5 to 26.10](https://img.shields.io/badge/MySQL-5.5%20to%2026.10-00758f)
 ![MariaDB 10.11 to 12.3](https://img.shields.io/badge/MariaDB-10.11%20to%2012.3-c0765a)
 ![Oracle Database 18c to 26ai](https://img.shields.io/badge/Oracle-18c%20to%2026ai-c74634)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
@@ -93,7 +93,7 @@ docker pull ghcr.io/adnannazir/backup-guard:postgres-17
 | Server | Tags |
 | --- | --- |
 | PostgreSQL | `postgres-14` to `postgres-19` |
-| MySQL | `mysql-8.0`, `mysql-8.4`, `mysql-9.7`, `mysql-26.10` |
+| MySQL | `mysql-5.7` ([for 5.5 and 5.6 too](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md#mysql-55-56-and-57)), `mysql-8.0`, `mysql-8.4`, `mysql-9.7`, `mysql-26.10` |
 | MariaDB | `mariadb-10.11`, `mariadb-11.4`, `mariadb-11.8`, `mariadb-12.3` |
 | Oracle | `oracle` |
 
@@ -106,8 +106,8 @@ docker run --rm -v ./backup-guard.yml:/etc/backup-guard/backup-guard.yml:ro \
   ghcr.io/adnannazir/backup-guard:postgres-17 doctor
 ```
 
-The images are for x86-64 and ARM64. To stay on one version of backup-guard, put it in front, like
-`0.9.0-postgres-17`. `latest` is the image for PostgreSQL 19.
+The images are for x86-64 and ARM64; `mysql-5.7` is for x86-64 only. To stay on one version of backup-guard, put it in front, like
+`0.10.0-postgres-17`. `latest` is the image for PostgreSQL 19.
 
 **pip.** Needs the client programs of your database on the PATH. For Oracle, none are needed:
 

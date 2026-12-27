@@ -35,7 +35,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import timedelta, timezone
+from datetime import timedelta
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import IO, Any
@@ -69,10 +69,12 @@ from .mysqltools import (
     SYSTEM_DATABASES,
     Endpoint,
     _program_env,
+    older,
     program,
     query,
     quote,
     source_endpoint,
+    utc_now,
 )
 from .physical import ArchiveError, _private, _safe_member
 from .physical_test import copy_prefix, remove_leftovers
@@ -465,10 +467,22 @@ def _clone_statement(conn: Any, source: Endpoint, target: Path) -> str:
     )
 
 
+def _server_program(cfg: Config, version: str) -> Program:
+    """The one that can start a copy of this server."""
+    mariadb = cfg.source.engine == "mariadb"
+    if not mariadb and numbers(version) < (8, 0, 17):
+        raise ToolError(
+            f"copies of the whole server need MySQL 8.0.17 or newer, and this one is {version}; "
+            "remove `physical` from the config and use dumps"
+        )
+    ours = find_server(mariadb, version, cfg.physical.restore_test.bin_dir)
+    if not mariadb:
+        _check_clone_version(ours, version)
+    return ours
+
+
 def _check_clone_version(ours: Program, version: str) -> None:
     theirs = numbers(version)
-    if theirs < (8, 0, 17):
-        raise ToolError(f"physical backups need MySQL 8.0.17 or newer; the server is {version}")
     if theirs < (8, 0, 37) and ours.version != theirs:
         raise ToolError(
             f"MySQL before 8.0.37 can be copied only by the very same version: the server is "
@@ -735,8 +749,8 @@ def _mark(cfg: Config, conn: Any, position: Position | None, at: str) -> dict[st
 
 def _now(conn: Any) -> str:
     """The server's clock, a second on, because iso() cuts off the rest of it."""
-    now = query(conn, "select utc_timestamp(6)")[0][0]
-    return iso(now.replace(tzinfo=timezone.utc) + timedelta(seconds=1))
+    now = utc_now(conn)
+    return iso(now + timedelta(seconds=1))
 
 
 def run_server_backup(cfg: Config) -> Run:
@@ -751,9 +765,7 @@ def run_server_backup(cfg: Config) -> Run:
             version = query(conn, "select version()")[0][0]
             if ("MariaDB" in version) != mariadb:
                 raise ToolError(f"this server is {version}, which does not fit source.engine")
-            ours = find_server(mariadb, version, cfg.physical.restore_test.bin_dir)
-            if not mariadb:
-                _check_clone_version(ours, version)
+            ours = _server_program(cfg, version)
             if problems := problems_of(conn, cfg):
                 raise ToolError("; ".join(problems))
             settings = _settings(conn)
@@ -836,16 +848,16 @@ def findings(cfg: Config, conn: Any) -> list[tuple[bool, str]]:
     try:
         not_as_root()
         version = query(conn, "select version()")[0][0]
-        ours = find_server(mariadb, version, cfg.physical.restore_test.bin_dir)
+        ours = _server_program(cfg, version)
         if mariadb:
             tool = find_backup_program(cfg.physical.restore_test.bin_dir)
             folder = server_folder(conn)
             found.append((True, f"{Path(tool).name} found, and it can read {folder}"))
-        else:
-            _check_clone_version(ours, version)
         found.append((True, f"physical backups: {title} server program {ours.text} found"))
     except ToolError as exc:
         found.append((False, f"physical: {exc}"))
+        if older(conn, 8, 0, 17):
+            return found
     problems = problems_of(conn, cfg)
     found += [(False, f"physical: {text}") for text in problems]
     if not problems:

@@ -13,30 +13,32 @@ import time
 import zlib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from datetime import timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 from typing import IO, Any
 
 from . import mysqltools
 from .binlog import BinlogError, Mark, Position
-from .binlog_stream import created, look_at, mark_here
+from .binlog_stream import created, look_at, mark_here, server_position
 from .config import Config, SourceConfig
 from .crypto import open_file, open_unpacked
 from .durations import human_duration, parse_duration
 from .engine import DatabaseExists, Engine, Finding, Loaded, Row
 from .manifest import iso
-from .mysqldump import DumpScanner, Rewriter, only_views
+from .mysqldump import DumpScanner, Rewriter, only_views, position_line
 from .mysqltools import (
     SYSTEM_DATABASES,
     Endpoint,
     error_text,
     find_program,
     no_limit,
+    older,
     parse_version,
     program,
     program_version,
     query,
     quote,
+    utc_now,
 )
 from .secrets import mask
 from .tools import ToolError
@@ -108,6 +110,42 @@ def _count(conn: Any, table: str) -> int:
     return int(query(conn, f"select count(*) from {quote(table)}")[0][0])  # noqa: S608
 
 
+_NAMES = (
+    "select table_name from information_schema.tables where table_schema = %s"
+    " union select routine_name from information_schema.routines where routine_schema = %s"
+    " union select trigger_name from information_schema.triggers where trigger_schema = %s"
+    " union select event_name from information_schema.events where event_schema = %s"
+)
+
+
+def lost_name(conn: Any, client: tuple[int, int], names: Iterable[str]) -> str | None:
+    """Why the programs cannot use one of these names on this server.
+
+    The programs of MySQL 8.0 and later introduce themselves with a character set that older
+    servers do not know. These then take their own default for it, which is often latin1, and read
+    names in the statements of the programs wrong. Values and definitions are not affected.
+    """
+    if client < (8, 0) or not older(conn, 8):
+        return None
+    odd = next((name for name in names if not name.isascii()), None)
+    used = query(
+        conn,
+        "select @@global.character_set_client, @@global.character_set_connection,"
+        " @@global.character_set_results",
+    )[0]
+    charset = next((name for name in used if not str(name).startswith("utf8")), None)
+    if odd is None or charset is None:
+        return None
+    return (
+        f"the server would read the name {odd!r} as {charset}, because the programs of MySQL "
+        f"{client[0]}.{client[1]} are too new for it; use those of MySQL 5.7"
+    )
+
+
+def names_in(conn: Any, database: str) -> list[str]:
+    return [database, *(name for (name,) in query(conn, _NAMES, *[database] * 4))]
+
+
 def _seconds(duration: str) -> float:
     return parse_duration(duration).total_seconds()
 
@@ -172,6 +210,8 @@ def missing_rights(grants: list[str], database: str, args: list[str]) -> list[st
 
 def _grants(conn: Any) -> list[str]:
     grants = [row[0] for row in query(conn, "show grants")]
+    if older(conn, 8):  # no roles yet
+        return grants
     roles = query(conn, "select current_role()")[0][0]
     if roles and "@" in roles:  # MySQL lists what a role may do only when asked
         grants += [row[0] for row in query(conn, f"show grants for current_user() using {roles}")]
@@ -273,8 +313,12 @@ def _account_statements(conn: Any, mariadb: bool, passwords: bool) -> Iterator[s
         ]
         for role in roles:
             yield f"CREATE ROLE IF NOT EXISTS {quote(role)}"
+    elif older(conn, 5, 7, 6):
+        yield from _old_account_statements(conn, passwords)
+        return
     else:
-        query(conn, "set session print_identified_with_as_hex = on")
+        if not older(conn, 8, 0, 17):
+            query(conn, "set session print_identified_with_as_hex = on")
         roles = []
         users = [
             f"{quote(user)}@{quote(host)}"
@@ -299,7 +343,7 @@ def _account_statements(conn: Any, mariadb: bool, passwords: bool) -> Iterator[s
                     statement,
                 )
             )
-    if not mariadb:
+    if not mariadb and not older(conn, 8):
         for user, host, role_user, role_host in query(
             conn, "select user, host, default_role_user, default_role_host from mysql.default_roles"
         ):
@@ -307,10 +351,41 @@ def _account_statements(conn: Any, mariadb: bool, passwords: bool) -> Iterator[s
             yield f"ALTER USER {quote(user)}@{quote(host)} DEFAULT ROLE {role}"
 
 
+# The form of a password's hash, but of no password.
+_NO_PASSWORD = "*" + "0" * 40
+_NATIVE = ("", "mysql_native_password", "mysql_old_password")
+
+
+def _old_account_statements(conn: Any, passwords: bool) -> Iterator[str]:
+    """MySQL 5.5 and 5.6 cannot show how an account was created, nor can they lock one.
+
+    Without its password, an account gets one that nobody knows.
+    """
+    accounts = query(
+        conn,
+        "select user, host, plugin, password, authentication_string from mysql.user"
+        " order by user, host",
+    )
+    names = []
+    for user, host, plugin, hashed, text in accounts:
+        names.append(f"{quote(user)}@{quote(host)}")
+        if not passwords:
+            how = f" identified by password '{_NO_PASSWORD}'"
+        elif (plugin or "") not in _NATIVE:
+            how = f" identified with {quote(plugin)} as {conn.escape(text or '')}"
+        else:
+            how = f" identified by password {conn.escape(hashed)}" if hashed else ""
+        yield f"CREATE USER {names[-1]}{how}"
+    for name in names:
+        for (statement,) in query(conn, f"show grants for {name}"):
+            yield re.sub(r" IDENTIFIED (?:BY PASSWORD|WITH) (?:'[^']*'|<secret>)", "", statement)
+
+
 # ----------------------------------------------------------------------------- read locks
 
 LOCK_WITHIN = 1.0
 LOCK_ATTEMPTS = 30
+LOCK_HELD = 2.0  # seconds at most, for a program that has to connect meanwhile
 
 
 def lock_pause(attempt: int) -> float:
@@ -318,43 +393,57 @@ def lock_pause(attempt: int) -> float:
     return 0.5 + random.random() * min(attempt, 5)  # noqa: S311
 
 
-class LockWatch:
-    """Ends the connection of a dump that waits too long for its read lock."""
+def read_lock(conn: Any) -> None:
+    """Stop all writes, which reading a position takes. Nobody waits for it longer than a second.
 
-    def __init__(self, server: Endpoint) -> None:
-        self.server = server
-        self.stuck = False
-        self._done = threading.Event()
-        self._thread = threading.Thread(target=self._watch, name="lock-watch", daemon=True)
+    A read lock waits for statements that are running, and new ones wait for it. When a running one
+    needs a row that such a new one would release, everything stands still. So it gives up after a
+    second, lets the others go on, and tries again. Raises the server's error in the end.
 
-    def __enter__(self) -> LockWatch:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.done()
-        self._thread.join(timeout=30)
-
-    def done(self) -> None:
-        self._done.set()
-
-    def _watch(self) -> None:
-        seen: dict[int, float] = {}
+    Other statements that seem to do the same, such as FLUSH LOCAL TABLES, leave the tables blocked
+    when they are stopped. Do not use them.
+    """
+    query(conn, f"set session lock_wait_timeout = {int(LOCK_WITHIN)}")
+    for attempt in range(LOCK_ATTEMPTS):
         try:
-            with self.server.connect() as conn:
-                while not self._done.wait(0.1):
-                    waiting = query(
-                        conn,
-                        "select id from information_schema.processlist where info like 'FLUSH %%'"
-                        " and user = substring_index(user(), '@', 1)",
-                    )
-                    now = time.monotonic()
-                    for (number,) in waiting:
-                        if now - seen.setdefault(number, now) >= LOCK_WITHIN:
-                            self.stuck = True
-                            query(conn, f"kill {int(number)}")
-        except mysql_errors() as exc:  # it had just ended, or the server is gone
-            log.debug("watching the read lock: %s", exc)
+            query(conn, "flush tables with read lock")
+            return
+        except mysql_errors() as exc:
+            if exc.args[0] != 1205 or attempt == LOCK_ATTEMPTS - 1:
+                raise
+        log.debug("no read lock at attempt %d", attempt + 1)
+        time.sleep(lock_pause(attempt))
+
+
+class Held:
+    """A read lock that ends by itself, whatever happens to the one who needs it."""
+
+    def __init__(self, conn: Any) -> None:
+        self.position = server_position(conn)
+        self.too_long = False
+        self._conn = conn
+        self._one = threading.Lock()  # a connection is for one thread at a time
+        self._released = False
+        self._timer = threading.Timer(LOCK_HELD, self._give_up)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _give_up(self) -> None:
+        try:
+            self.release(too_long=True)
+        except mysql_errors() as exc:  # the connection is gone, and the lock with it
+            log.debug("giving up a read lock: %s", exc)
+
+    def release(self, too_long: bool = False) -> None:
+        self._timer.cancel()
+        with self._one:
+            if not self._released:
+                self._released, self.too_long = True, too_long
+                query(self._conn, "unlock tables")
+
+
+class _HeldTooLong(ToolError):
+    """The dump had not begun to read when the lock had to go."""
 
 
 # ----------------------------------------------------------------------------- the engine
@@ -365,6 +454,9 @@ _FUNCTION_REFUSED = (
 )
 
 
+NO_BLOCK_DDL = "backup.block_ddl needs MySQL 8.0 or newer; this server cannot do that"
+
+
 class MySQL(Engine):
     object_label = "columns, indexes, views, code"
 
@@ -372,7 +464,7 @@ class MySQL(Engine):
         self.mariadb = mariadb
         self.name = self.load_tool = "mariadb" if mariadb else "mysql"
         self.title = "MariaDB" if mariadb else "MySQL"
-        self.oldest_scratch = (10, 6) if mariadb else (8, 0)
+        self.oldest_scratch = (10, 6) if mariadb else (5, 5)
         self.restore_hint = (
             "Views and stored code belong to users that may not exist here, or may not use the new "
             "database: run globals.sql first, or use --no-owner"
@@ -399,7 +491,7 @@ class MySQL(Engine):
     def identity(self, server: Endpoint) -> tuple[str, int]:
         """A name and the time of the server's start."""
         with server.connect() as conn:
-            if self.mariadb:
+            if self.mariadb or older(conn, 5, 6):  # they have no identifier
                 name = "|".join(
                     map(str, query(conn, "select @@hostname, @@port, @@datadir, @@pid_file")[0])
                 )
@@ -410,7 +502,7 @@ class MySQL(Engine):
         return name, int(now) - int(uptime)
 
     def same_server(self, one: tuple[str, int], other: tuple[str, int]) -> bool:
-        if not self.mariadb:
+        if "|" not in one[0]:
             return one[0] == other[0]
         return one[0] == other[0] and abs(one[1] - other[1]) <= 2  # both are whole seconds
 
@@ -439,9 +531,11 @@ class MySQL(Engine):
             with server.connect() as conn:
                 every = [n for (n,) in query(conn, "show databases")]
                 ignore_case = query(conn, "select @@lower_case_table_names")[0][0] != 0
-                if problem := self._too_new(conn):
-                    raise BinlogError(problem)
                 self._mark = mark_here(cfg.source, conn)
+                more = {}
+                if older(conn, 8) and not older(conn, 5, 6, 6):  # newer ones say it in the log
+                    explicit = query(conn, "select @@global.explicit_defaults_for_timestamp")
+                    more["explicit_timestamps"] = bool(explicit[0][0])
         except (BinlogError, mysql_errors()) as exc:
             why = explain(exc) if isinstance(exc, mysql_errors()) else str(exc)
             log.warning("no recovery to any moment from this backup: %s", why)
@@ -451,25 +545,12 @@ class MySQL(Engine):
         return {
             "binlog": {
                 **self._mark.dump(),
+                **more,
                 "ignore_case": ignore_case,
                 "all_databases": wanted == "all",
                 "left_out": sorted(set(others) - set(SYSTEM_DATABASES)),
             }
         }
-
-    def _too_new(self, conn: Any) -> str | None:
-        """MySQL 8.2 has a new word for the position, and its mysqldump knows no other one."""
-        if self.mariadb:
-            return None
-        text = query(conn, "select version()")[0][0]
-        server = tuple(int(n) for n in text.split("-")[0].split(".")[:2])
-        if server >= (8, 2) or program_version(find_program("dump", False), False) < (8, 2):
-            return None
-        return (
-            "this mysqldump is too new to read the position of a MySQL "
-            f"{server[0]}.{server[1]} server in its binary log; "
-            "use the client programs of the server's version"
-        )
 
     def databases(self, server: Endpoint, exclude: list[str]) -> list[str]:
         with server.connect() as conn:
@@ -498,7 +579,7 @@ class MySQL(Engine):
                 "mysql.*; or set backup.include_globals to false"
             ) from exc
 
-    def _dump_command(self, database: str, cfg: Config, position: bool = False) -> list[str]:
+    def _dump_command(self, database: str, cfg: Config) -> list[str]:
         path = find_program("dump", self.mariadb)
         options = [
             "--single-transaction",
@@ -513,14 +594,16 @@ class MySQL(Engine):
             "--default-character-set=utf8mb4",
             "--max-allowed-packet=1G",
         ]
-        if position:
-            newer = not self.mariadb and program_version(path, self.mariadb) >= (8, 4)
-            options.append("--source-data=2" if newer else "--master-data=2")
         if self.mariadb:
+            if self._mark:  # it knows the position of its snapshot, and needs no lock for that
+                options.append("--master-data=2")
             options.append("--max-statement-time=0")
         else:
-            options += ["--set-gtid-purged=OFF", "--column-statistics=0"]
-            if program_version(path, self.mariadb) >= (8, 4):  # older ones have no such option
+            options.append("--set-gtid-purged=OFF")
+            version = program_version(path, self.mariadb)
+            if version >= (8, 0):
+                options.append("--column-statistics=0")
+            if version >= (8, 4):  # older ones have no such option
                 limits = _lock_timeout(cfg) + no_limit(self.mariadb).replace("set session", ",")
                 options.append(f"--init-command={limits}")
         return [path, *options, *self._dump_args(database, cfg), "--", database]
@@ -543,13 +626,16 @@ class MySQL(Engine):
             query(conn, _lock_timeout(cfg))
             if cfg.backup.block_ddl:
                 self._block_ddl(conn)
+            client = program_version(find_program("dump", self.mariadb), self.mariadb)
+            if problem := lost_name(conn, client, names_in(conn, database)):
+                raise ToolError(problem)
             args = cfg.backup.mysqldump_args
             if missing := missing_rights(_grants(conn), database, args):
                 raise ToolError(
                     f"{server.user} has no right to {', '.join(missing)}: parts of the database "
                     "would be missing from the backup"
                 )
-            if not self.mariadb:  # estimates may be a day old otherwise
+            if not self.mariadb and not older(conn, 8):  # estimates may be a day old otherwise
                 query(conn, "set session information_schema_stats_expiry = 0")
             tables = list_tables(conn, database)
             before = object_counts(conn, database)
@@ -591,6 +677,8 @@ class MySQL(Engine):
 
     def _block_ddl(self, conn: Any) -> None:
         """Make CREATE, ALTER and DROP wait for as long as this connection is open."""
+        if older(conn, 8):
+            raise ToolError(NO_BLOCK_DDL)
         try:
             if self.mariadb:
                 query(conn, "backup stage start")
@@ -628,29 +716,35 @@ class MySQL(Engine):
     ) -> tuple[DumpScanner, str | None]:
         """Write the dump, with its position if the server allows that quickly.
 
-        To know its position, mysqldump stops all writes for an instant. It waits for statements
-        that are running, and new ones wait for it. When a running one needs a row that such a new
-        one would release, everything stands still. So nobody waits longer than a second here, and
-        then it is tried again. A backup without its position is still better than none.
+        MySQL does not tell the position of a snapshot. So all writes stop for the moment in which
+        mysqldump opens its snapshot, and the position is read then. mysqldump can do that itself,
+        but on a busy server it may block everybody for as long as the slowest statement takes.
+        A backup without its position is still better than none.
         """
         if self.mariadb or not self._mark:
             return self._write_dump(server, database, out, cfg, conn)
-        for attempt in range(LOCK_ATTEMPTS):
-            with LockWatch(server) as watch:
-                try:
-                    return self._write_dump(server, database, out, cfg, conn, watch)
-                except ToolError:
-                    if not watch.stuck:
-                        raise
-            out.unlink(missing_ok=True)
-            log.debug("  %s: no read lock at attempt %d", database, attempt + 1)
-            time.sleep(lock_pause(attempt))
+        for _ in range(3):
+            try:
+                with server.connect() as locker:
+                    read_lock(locker)
+                    held = Held(locker)
+                    try:
+                        return self._write_dump(server, database, out, cfg, conn, held)
+                    finally:
+                        held.release()
+            except _HeldTooLong:
+                out.unlink(missing_ok=True)
+            except mysql_errors() as exc:
+                out.unlink(missing_ok=True)
+                if exc.args[0] != 1205:
+                    raise ToolError(f"cannot read the position: {explain(exc)}") from exc
+                break
         log.warning(
             "  %s: the server was too busy for a read lock, so this dump does not know its "
             "position in the binary log",
             database,
         )
-        return self._write_dump(server, database, out, cfg, conn, locked=False)
+        return self._write_dump(server, database, out, cfg, conn)
 
     def _write_dump(
         self,
@@ -659,23 +753,29 @@ class MySQL(Engine):
         out: Path,
         cfg: Config,
         conn: Any,
-        watch: LockWatch | None = None,
-        locked: bool = True,
+        held: Held | None = None,
     ) -> tuple[DumpScanner, str | None]:
         """Returns what is in the dump, and a moment right after its position was read."""
         scanner, seen = DumpScanner(), None
         timeout = _seconds(cfg.backup.timeout)
-        command = self._dump_command(database, cfg, position=locked and self._mark is not None)
+        command = self._dump_command(database, cfg)
+        position = held.position if held else None
         with program(server, command, timeout) as (proc, errors):
             with _new_dump(out, int(cfg.backup.compress)) as fh:
+                if position:
+                    line = position_line(position)
+                    fh.write(line)
+                    scanner.feed(line)
                 for line in proc.stdout:
                     fh.write(line)
                     scanner.feed(line)
-                    if scanner.position and seen is None:
-                        now = query(conn, "select utc_timestamp(6)")[0][0]
-                        if watch:
-                            watch.done()
-                        seen = iso(now.replace(tzinfo=timezone.utc) + timedelta(seconds=1))
+                    if held and scanner.reading:
+                        held.release()
+                        if held.too_long:
+                            raise _HeldTooLong("mysqldump took too long to connect")
+                        held = None
+                    if scanner.position and scanner.reading and seen is None:
+                        seen = iso(utc_now(conn) + timedelta(seconds=1))
             proc.wait()
             if proc.returncode == 0 and (said := error_text(errors)):
                 log.warning("%s: %s", self.title, said[-2000:])
@@ -782,6 +882,7 @@ class MySQL(Engine):
             # The events of a copy must not start to work next to those of the original.
             disable_events=scratch or name != entry["database"],
         )
+        rewriter.forget_mode = self._forgets_mode(server)
         with _open_dump(path) as fh:
             said = self._feed(server, name, rewriter.lines(fh), timeout, skip_binlog=scratch)
         without = self._judge(said, name, rewriter.views_at, scratch)
@@ -798,11 +899,16 @@ class MySQL(Engine):
             )
         return Loaded()
 
+    def _forgets_mode(self, server: Endpoint) -> bool:
+        """MySQL 8.0 refuses a mode that was usual before."""
+        with server.connect() as conn:
+            return not self.mariadb and not older(conn, 8)
+
     def load_original(
         self, server: Endpoint, name: str, path: Path, timeout: float | None = None
     ) -> list[str]:
         """Load a dump as it is. Returns the views that wait for other databases."""
-        rewriter = Rewriter(name, name)
+        rewriter = Rewriter(name, name, forget_mode=self._forgets_mode(server))
         with _open_dump(path) as fh:
             said = self._feed(server, name, rewriter.lines(fh), timeout, skip_binlog=True)
         return self._judge(said, name, rewriter.views_at, lenient=True)
@@ -824,7 +930,10 @@ class MySQL(Engine):
     ) -> str:
         """Run a dump in a database. Returns the errors that the client printed."""
         client = find_program("client", self.mariadb)
-        program_version(client, self.mariadb)
+        version = program_version(client, self.mariadb)
+        with server.connect() as conn:
+            if problem := lost_name(conn, version, [name]):
+                raise ToolError(problem)
         args = [
             client,
             "--default-character-set=utf8mb4",
@@ -951,11 +1060,18 @@ class MySQL(Engine):
                 found.append((False, f"{cfg.source.user} needs for {db}: {', '.join(missing)}"))
         if not any(lacking.values()):
             found.append((True, f"the backup user may read all of {len(names)} database(s)"))
-        if not self.mariadb and query(conn, "select @@global.max_execution_time")[0][0]:
+        if cfg.backup.block_ddl and older(conn, 8):
+            found.append((False, NO_BLOCK_DDL))
+        limited = not self.mariadb and not older(conn, 5, 7, 8)
+        if limited and query(conn, "select @@global.max_execution_time")[0][0]:
             if program_version(find_program("dump", False), False) < (8, 4):
                 text = "max_execution_time of the server also stops mysqldump before 8.4"
                 found.append((False, f"{text}; use a newer one, or long dumps will fail"))
         for db in names:
+            if shutil.which("mariadb-dump" if self.mariadb else "mysqldump"):
+                client = program_version(find_program("dump", self.mariadb), self.mariadb)
+                if problem := lost_name(conn, client, names_in(conn, db)):
+                    found.append((False, problem))
             if floats := query(conn, _FLOATS, db):
                 what = f"{len(floats)} FLOAT column(s) of {db}, first {'.'.join(floats[0])}"
                 found.append((True, f"{what}: {self.title}'s dump keeps 6 digits of them"))
@@ -974,8 +1090,6 @@ class MySQL(Engine):
             return [(False, what)]
         seen = look_at(conn, cfg.source)
         if problem := seen.problem():
-            return [(False, problem)]
-        if problem := self._too_new(conn):
             return [(False, problem)]
         found: list[Finding] = [
             (True, f"the binary log can be received, {len(seen.sizes)} file(s)")

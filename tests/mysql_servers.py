@@ -10,6 +10,7 @@ server, and the client programs of the same version on the PATH. For example:
 from __future__ import annotations
 
 import os
+import re
 import time
 from contextlib import contextmanager
 
@@ -26,6 +27,25 @@ def why_not() -> str | None:
     return "BACKUP_GUARD_TEST_MYSQL_SOURCE and BACKUP_GUARD_TEST_MYSQL_SCRATCH are not set"
 
 
+def count_to(last: int) -> str:
+    """A query for the numbers from 1 on, up to 9999. MySQL before 8.0 knows no better way."""
+    digits = " union all ".join(f"select {n} as d" for n in range(10))
+    tables = ", ".join(f"({digits}) as d{n}" for n in range(4))
+    number = "d0.d + 10 * d1.d + 100 * d2.d + 1000 * d3.d"
+    return f"(select {number} as n from {tables} where {number} between 1 and {last})"
+
+
+# What MySQL before 5.6 and before 5.7 cannot do, and what does nearly the same.
+_BEFORE_5_7 = [(r" generated always as \(qty \* 2\) stored", ""), (r"\bj json\b", "j text")]
+_BEFORE_5_6 = [
+    (r"\b(datetime|timestamp|current_timestamp|now)\([36]\)", r"\1"),
+    (r"\bdatetime default now", "timestamp default now"),
+    (r"\bnow default", "now() default"),
+    (r"st_geomfromtext", "geomfromtext"),
+    (r"select now as", "select now() as"),
+]
+
+
 class Server:
     def __init__(self, dsn: str) -> None:
         self.dsn = dsn
@@ -37,6 +57,14 @@ class Server:
         self.engine = "mariadb" if self.mariadb else "mysql"
         self.number = tuple(int(n) for n in self.version.split("-")[0].split(".")[:2])
 
+    def adapt(self, statement: str) -> str:
+        """The statement as an old server understands it."""
+        changes = [] if self.mariadb or self.number >= (5, 7) else [*_BEFORE_5_7]
+        changes += [] if self.mariadb or self.number >= (5, 6) else _BEFORE_5_6
+        for pattern, text in changes:
+            statement = re.sub(pattern, text, statement)
+        return statement
+
     @contextmanager
     def connect(self, database: str | None = None):
         with self.endpoint.connect(database) as conn:
@@ -47,7 +75,7 @@ class Server:
         rows: list[tuple] = []
         with self.connect(database) as conn:
             for statement in statements:
-                rows = query(conn, statement)
+                rows = query(conn, self.adapt(statement))
         return rows
 
     def databases(self) -> set[str]:

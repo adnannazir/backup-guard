@@ -4,6 +4,7 @@
 #   tests/run-mysql.sh mysql:8.4                  the servers and the client programs
 #   tests/run-mysql.sh mysql:8.0 mysql:8.4        an older server with newer client programs
 #   tests/run-mysql.sh mariadb:11.8 mariadb:11.8 -k accounts     and arguments for pytest
+#   SCRATCH=mysql:8.0 tests/run-mysql.sh mysql:5.7 mysql:8.0 -k moving     a newer scratch server
 set -eu
 cd "$(dirname "$0")/.."
 server=${1:?which image? for example mysql:8.4}
@@ -28,25 +29,27 @@ trap 'exit 1' INT TERM
 docker build -q -f Dockerfile.mysql --build-arg "CLIENT=$client" -t "$tag" . >/dev/null
 docker network create "$net" >/dev/null
 start() {
-  name=$1
-  shift
+  name=$1 image=$2
+  shift 2
   docker run -d --name "$net-$name" --network "$net" --network-alias "$name" \
-    -e MYSQL_ROOT_PASSWORD=$password -e MARIADB_ROOT_PASSWORD=$password "$server" "$@" >/dev/null
+    -e MYSQL_ROOT_PASSWORD=$password -e MARIADB_ROOT_PASSWORD=$password "$image" "$@" >/dev/null
 }
 # The source writes a binary log, as most real servers do. A scratch server needs none.
 set_up="--log-bin=binlog --server-id=1"
 case $server in
-  # One of them stores its files in another way, which a copy has to notice.
-  mariadb:11.4*)
+  mysql:5.*)  # rows in the log became the default with 5.7.7
+    set_up="$set_up --binlog-format=ROW"
+    ;;
+  mariadb:11.4*)  # one of them stores its files in another way, which a copy has to notice
     set_up="$set_up --innodb-page-size=8k --innodb-data-file-path=ibdata1:12M;ibdata2:12M:autoextend"
     ;;
 esac
 # shellcheck disable=SC2086  # several words
-start source $set_up
+start source "$server" $set_up
 case $server in
-  mysql*) start scratch --skip-log-bin ;;
+  mysql*) start scratch "${SCRATCH:-$server}" --skip-log-bin ;;
   *)
-    start scratch
+    start scratch "${SCRATCH:-$server}"
     # For the test of recovery by hand. The images of MySQL do not have this program.
     docker cp "$net-source:/usr/bin/mariadb-binlog" "$tools/" >/dev/null
     ;;

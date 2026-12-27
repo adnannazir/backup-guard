@@ -18,6 +18,7 @@ from backup_guard.mysql_physical import (
     ArchiveError,
     _bandwidth,
     _check_clone_version,
+    _server_program,
     copy_problem,
     layout,
     pack,
@@ -252,8 +253,11 @@ def test_versions_that_can_clone(tmp_path):
     _check_clone_version(ours(8, 0, 30), "8.0.30")
     with pytest.raises(ToolError, match="the very same version"):
         _check_clone_version(ours(8, 0, 46), "8.0.36")
-    with pytest.raises(ToolError, match=r"8\.0\.17 or newer"):
-        _check_clone_version(ours(8, 0, 16), "8.0.16")
+    source = {"engine": "mysql", "databases": "all"}
+    cfg = Config.model_validate({"source": source, "backup": {"storage": "/x"}, "physical": {}})
+    for version in ("8.0.16", "5.7.44-log", "5.5.62"):
+        with pytest.raises(ToolError, match=r"8\.0\.17 or newer.* use dumps"):
+            _server_program(cfg, version)
 
 
 def test_bandwidth():

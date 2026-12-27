@@ -9,8 +9,9 @@ PostgreSQL has [a page of its own](point-in-time.md).
 
 ## Turning it on
 
-The server needs these settings. The first two are the default of MySQL 8.0 and later. In MariaDB you
-have to set both, and restart it:
+The server needs these settings. They are the default of MySQL 8.0 and later. In MariaDB and in MySQL
+[5.5, 5.6 and 5.7](mysql.md#mysql-55-56-and-57) you have to set them, and restart the server. MySQL 5.x
+wants a `server_id` too:
 
 ```ini
 [mysqld]
@@ -49,14 +50,11 @@ backup-guard status            # Recovery to any moment: from ... until 3.1s ago
 
 For the server, backup-guard is one more replica. No `mysqlbinlog` is needed on its machine.
 
-**A MySQL 8.0 server needs the client programs of 8.0 for this** (for Docker, the
-image `mysql-8.0`). Newer ones make good backups of it, but cannot read its position in the binary log.
-`doctor` tells you.
-
 ### How long the server keeps its log
 
 Unlike PostgreSQL, the server does not wait for backup-guard. It deletes its log after
-`binlog_expire_logs_seconds`: 30 days by default in MySQL, 10 days in recent versions of MariaDB. While
+`binlog_expire_logs_seconds`: 30 days by default in MySQL, 10 days in recent versions of MariaDB. In MySQL
+5.x it is `expire_logs_days`, and by default it keeps everything. While
 backup-guard is down for less than that, nothing is lost. After that there is a hole. backup-guard
 begins again at the present and reports the hole, and the next backup closes it.
 
@@ -70,7 +68,7 @@ Choose one:
 
 | Option | Goes to |
 | --- | --- |
-| `--to-time '2026-12-25 14:05:00+01:00'` | Everything that was committed before then. The time zone is required (`Z` is UTC). MySQL notes commits to the microsecond, MariaDB to the second |
+| `--to-time '2026-12-25 14:05:00+01:00'` | Everything that was committed before then. The time zone is required (`Z` is UTC). MySQL 8.0 and later note commits to the microsecond, MariaDB and MySQL 5.x to the second |
 | `--to-position binlog.000012:4711` | Everything before this position in the log |
 | `--to-latest` | All that has been received |
 
@@ -207,11 +205,12 @@ a server, take physical backups, whose test needs none, or set `restore_test_eve
 
 ## What it asks of the server
 
-- **MySQL:** to know its position, each dump needs a read lock on the whole server for an instant
-  (`FLUSH TABLES WITH READ LOCK`), and so does the weekly test. If the server cannot give it within a
-  second, because long statements are running, backup-guard gives up and tries again a little later, 30
-  times. If it never works, the dump is made without its position. It is a good backup, but recovery to
-  any moment cannot start from it, and `status` says so.
+- **MySQL:** to know its position, each dump stops all writes for the moment in which `mysqldump` connects
+  and opens its snapshot (`FLUSH TABLES WITH READ LOCK`). That is usually a fraction of a second, and never
+  more than two. The weekly test does it once as well. If the server cannot give the lock within a second,
+  because long statements are running, backup-guard gives up, lets the others go on, and tries again a
+  little later, 30 times. If it never works, the dump is made without its position. It is a good backup, but
+  recovery to any moment cannot start from it, and `status` says so.
 - **MariaDB** needs no lock.
 - Receiving is as much work as one more replica.
 

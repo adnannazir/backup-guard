@@ -11,6 +11,8 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
+from .binlog import Position
+
 _NAME = rb"`((?:[^`]|``)+)`"
 _CREATE_TABLE = re.compile(rb"CREATE TABLE " + _NAME)
 _INSERT = re.compile(
@@ -24,6 +26,8 @@ _HAS_DEFINER = (
     b"/*!50106 CREATE*/ ",
     b"CREATE DEFINER=",
 )
+# In front of each trigger, event, function and procedure.
+_SETS_MODE = (b"/*!50003 SET sql_mode ",)
 _EVENT = b"/*!50106 CREATE*/ "
 _ENABLED = re.compile(rb" ENABLE DO ")
 _VIEW = re.compile(rb"/\*!50001 VIEW " + _NAME)
@@ -33,6 +37,18 @@ _POSITION = re.compile(
     rb"-- CHANGE (?:MASTER|REPLICATION SOURCE) TO (?:MASTER|SOURCE)_LOG_FILE='([^']+)',"
     rb" (?:MASTER|SOURCE)_LOG_POS=(\d+)"
 )
+
+
+# What each part of a dump begins with.
+_SECTIONS = (b"-- Table structure", b"-- Temporary ", b"-- Dumping ", b"-- Final ", b"CREATE ")
+
+
+def position_line(position: Position) -> bytes:
+    """What mysqldump writes itself with --source-data=2, for whoever recovers by hand."""
+    return (
+        "-- CHANGE REPLICATION SOURCE TO "
+        f"SOURCE_LOG_FILE='{position.file}', SOURCE_LOG_POS={position.offset};\n"
+    ).encode()
 
 
 def unquote(name: bytes) -> str:
@@ -55,12 +71,15 @@ class DumpScanner:
 
     rows: dict[str, int] = field(default_factory=dict)
     complete: bool = False
-    # Where the dump is in the binary log, when it was made with --source-data=2.
+    reading: bool = False  # it has come to the first table, so its snapshot is open
+    # Where the dump is in the binary log, when that is written in its first lines.
     position: tuple[str, int] | None = None
     _inserting: str | None = None
     _in_code: bool = False
 
     def feed(self, line: bytes) -> None:
+        if not self.reading and line.startswith(_SECTIONS):
+            self.reading = True
         if self._inserting is not None:  # MariaDB writes each row on a line of its own
             self._add(self._inserting, line)
         elif self._in_code:
@@ -75,7 +94,7 @@ class DumpScanner:
         elif line.startswith(b"DELIMITER ;;"):
             self._in_code = True
         elif line.startswith(b"-- Dump completed"):
-            self.complete = True
+            self.complete = self.reading = True
         elif not self.position and not self.rows and (match := _POSITION.match(line)):
             self.position = match[1].decode(), int(match[2])
 
@@ -92,6 +111,7 @@ class Rewriter:
     new_name: str
     drop_definers: bool = False
     disable_events: bool = False
+    forget_mode: bool = False
     disabled: int = 0
     # Where the final definition of each view is, to understand the client's error messages.
     views_at: dict[int, str] = field(default_factory=dict)
@@ -104,6 +124,9 @@ class Rewriter:
         for number, line in enumerate(dump, 1):
             if line.startswith((b"INSERT", b"(")):
                 yield line
+                continue
+            if self.forget_mode and line.startswith(_SETS_MODE):
+                yield re.sub(rb",NO_AUTO_CREATE_USER|NO_AUTO_CREATE_USER,?", b"", line)
                 continue
             if match := _VIEW.match(line):
                 # The statement starts two lines earlier, which is what an error would name.

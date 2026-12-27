@@ -15,6 +15,7 @@ run --entrypoint sh "$image" -c 'touch /var/lib/backup-guard/backups/x'
 tag=${image##*:}
 case $tag in
   *postgres-*) want="(PostgreSQL) ${tag##*-}." program=pg_dump ;;
+  *mysql-5.*) want="Distrib ${tag##*-}." program=mysqldump ;;
   *mysql-*) want="Ver ${tag##*-}." program=mysqldump ;;
   *mariadb-*) want="${tag##*-}." program=mariadb-dump ;;
   *) want= program=pg_dump ;;
@@ -22,6 +23,8 @@ esac
 run --entrypoint "$program" "$image" --version | grep -F -- "$want"
 # Physical backups need the server as well: it has to start in the image, with all its libraries.
 case $tag in
+  *mysql-5.*)  # it has none
+    run --entrypoint mysql "$image" --version ;;
   *mysql-*)
     run --entrypoint sh "$image" -c 'cd /tmp && mkdir data && mysqld --no-defaults \
       --initialize-insecure --datadir=/tmp/data &&

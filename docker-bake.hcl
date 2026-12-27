@@ -1,7 +1,7 @@
 # Every image that is published. To build one of them here:
 #   docker buildx bake --load postgres-17
 # The version comes from the environment, and without it the tags have none:
-#   VERSION=0.9.0 docker buildx bake --print
+#   VERSION=0.10.0 docker buildx bake --print
 
 variable "VERSION" { default = "" }
 variable "REPOSITORY" { default = "ghcr.io/adnannazir/backup-guard" }
@@ -41,7 +41,7 @@ target "postgres" {
 
 target "mysql" {
   name       = "mysql-${replace(version, ".", "-")}"
-  matrix     = { version = ["8.0", "8.4", "9.7", "26.10"] }
+  matrix     = { version = ["5.7", "8.0", "8.4", "9.7", "26.10"] }
   dockerfile = "Dockerfile.mysql"
   args       = { CLIENT = "mysql:${version}" }
   tags       = tags(["mysql-${version}"])

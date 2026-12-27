@@ -50,6 +50,7 @@ jobs:
           - postgres-17
           - postgres-18
           - postgres-19
+          - mysql-5-7
           - mysql-8-0
           - mysql-8-4
           - mysql-9-7
@@ -61,16 +62,18 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.version.outputs.version }}
+      # There never was a MySQL 5.7 for ARM in Docker.
+      PLATFORMS: ${{ matrix.target == 'mysql-5-7' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
     steps:
       - uses: actions/checkout@v4
       - name: Run ARM programs, too
         run: |
           docker run --privileged --rm tonistiigi/binfmt --install arm64
           docker buildx create --use
-      - name: Build and try it on both kinds of machine
+      - name: Build and try it on each kind of machine
         run: |
           image=$(docker buildx bake --print "$TARGET" | jq -r ".target[\"$TARGET\"].tags[0]")
-          for platform in linux/amd64 linux/arm64; do
+          for platform in $(echo "$PLATFORMS" | tr , " "); do
             docker buildx bake --load --set "*.platform=$platform" "$TARGET"
             tests/smoke-image.sh "$image" "$platform"
           done
@@ -80,7 +83,7 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx bake --push --set "*.platform=linux/amd64,linux/arm64" "$TARGET"
+          docker buildx bake --push --set "*.platform=$PLATFORMS" "$TARGET"
 
   pypi:
     needs: [version, images]

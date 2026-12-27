@@ -4,6 +4,7 @@ import random
 
 import pytest
 
+from backup_guard.binlog import Position
 from backup_guard.mysql import (
     MySQL,
     _covers,
@@ -11,7 +12,14 @@ from backup_guard.mysql import (
     _without_password,
     missing_rights,
 )
-from backup_guard.mysqldump import DumpScanner, Rewriter, count_rows, only_views
+from backup_guard.mysqldump import (
+    DumpScanner,
+    Rewriter,
+    count_rows,
+    only_views,
+    position_line,
+)
+from backup_guard.mysqltools import Endpoint, program_version
 from backup_guard.tools import ToolError
 
 
@@ -279,3 +287,55 @@ def test_only_the_views_that_are_wanted():
     ]
     assert list(only_views(dump, ["b`c"])) == [dump[4]]
     assert list(only_views(dump, ["a"])) == [dump[2]]
+
+
+# ----------------------------------------------------------------------------- old servers
+
+
+@pytest.mark.parametrize(("version", "fits"), [("5.6.51", False), ("5.7.44", True)])
+def test_programs_that_are_too_old(tmp_path, version, fits):
+    program = tmp_path / "mysqldump"
+    program.write_text(f"#!/bin/sh\necho 'mysqldump  Ver 10.13 Distrib {version}, for Linux'\n")
+    program.chmod(0o755)
+    if fits:
+        assert program_version(str(program), False) == (5, 7)
+        return
+    with pytest.raises(ToolError, match="too old; use the programs of MySQL 8"):
+        program_version(str(program), False)
+
+
+@pytest.mark.parametrize(
+    ("said", "wrong"),
+    [("[SSL: WRONG_VERSION_NUMBER] wrong version number", ToolError), ("timed out", OSError)],
+)
+def test_a_server_with_an_old_kind_of_tls(monkeypatch, said, wrong):
+    pymysql = pytest.importorskip("pymysql")
+
+    def connect(**_options):
+        if wrong is OSError:
+            raise OSError(said)
+        raise pymysql.err.OperationalError(2003, f"Can't connect to MySQL server ({said})")
+
+    monkeypatch.setattr(pymysql, "connect", connect)
+    with pytest.raises(wrong, match="sslmode" if wrong is ToolError else said):
+        with Endpoint(host="old").connect():
+            pass
+
+
+def test_a_mode_that_mysql_8_refuses():
+    line = b"/*!50003 SET sql_mode              = 'STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER' */ ;\n"
+    row = b"INSERT INTO `t` VALUES ('NO_AUTO_CREATE_USER');\n"
+    changed = list(Rewriter("a", "b", forget_mode=True).lines([line, row]))
+    assert changed == [line.replace(b",NO_AUTO_CREATE_USER", b""), row]
+    assert list(Rewriter("a", "b").lines([line, row])) == [line, row]
+
+
+def test_the_position_in_a_dump():
+    line = position_line(Position.of("binlog.000012", 4711))
+    scanner = DumpScanner()
+    scanner.feed(line)
+    assert scanner.position == ("binlog.000012", 4711) and not scanner.reading
+    scanner.feed(b"-- MySQL dump 10.13  Distrib 8.4.0, for Linux (x86_64)\n")
+    assert not scanner.reading
+    scanner.feed(b"-- Table structure for table `t`\n")
+    assert scanner.reading

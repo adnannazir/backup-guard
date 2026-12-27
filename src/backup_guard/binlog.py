@@ -147,9 +147,24 @@ def split_header(raw: bytes) -> tuple[int, int, int, int, int, int]:
     return _HEADER.unpack_from(raw)
 
 
+def written_by(body: bytes) -> tuple[int, ...] | None:
+    """The version of the MySQL server in a format description. None for MariaDB."""
+    text = body[2:52].rstrip(b"\0").decode("latin-1")
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(map(int, match.groups())) if match and "MariaDB" not in text else None
+
+
+def checks_itself(format_event: bytes) -> bool:
+    """Whether a format description ends with a checksum. Before MySQL 5.6.1, there were none."""
+    version = written_by(format_event[HEADER_SIZE:])
+    return version is None or version >= (5, 6, 1)
+
+
 def uses_checksums(format_event: bytes) -> bool:
-    """Whether the events after this format description end with a checksum. It has one itself."""
-    return len(format_event) > HEADER_SIZE + 5 and format_event[-5] == 1
+    """Whether the events after this format description end with a checksum."""
+    if not checks_itself(format_event) or len(format_event) <= HEADER_SIZE + 5:
+        return False
+    return format_event[-5] == 1
 
 
 def read_event(raw: bytes, checksum: bool, at: Position | None = None) -> Event:
@@ -324,7 +339,7 @@ def check_piece(path: Path, checksum: bool | None = None) -> bool | None:
                 try:
                     read_event(
                         raw,
-                        checksum or raw[4] == FORMAT,
+                        checks_itself(raw) if raw[4] == FORMAT else checksum,
                         Position(piece.number, offset, piece.file),
                     )
                 except BinlogError as exc:
@@ -439,7 +454,7 @@ class Series:
         for at, raw in self.raw_events(start):
             if raw[4] == FORMAT:
                 checksum = uses_checksums(raw)
-            yield read_event(raw, checksum or raw[4] == FORMAT, at)
+            yield read_event(raw, checks_itself(raw) if raw[4] == FORMAT else checksum, at)
 
     def hole(self, after: Position | None = None) -> str | None:
         """The first place, in the file of `after` or later, where something is missing."""
@@ -508,8 +523,8 @@ def covered_until(cfg: Config) -> datetime | None:
     return from_iso(state.get("covered_until"))
 
 
-def mariadb_name(source_key: str) -> str:
-    """MariaDB servers have no lasting identifier, so the archive is named after the address."""
+def address_name(source_key: str) -> str:
+    """MariaDB and MySQL 5.5 have no lasting identifier: the archive is named after the address."""
     return hashlib.sha256(source_key.encode()).hexdigest()[:32]
 
 

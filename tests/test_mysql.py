@@ -25,6 +25,7 @@ from backup_guard.restore_test import RestoreTestError, run_restore_test
 from backup_guard.verify import verify_run
 
 from . import mysql_servers
+from .mysql_servers import count_to
 from .test_integration import checks_of, dump_of, invoke, write_config
 from .test_remote import config as bucket_config
 from .test_remote import keys, needs_s3, remote  # noqa: F401
@@ -82,8 +83,7 @@ def shop(source, names):
     source.run(
         "create table customers (id int auto_increment primary key, name varchar(60) not null"
         " unique, country char(2) default 'PK')",
-        "insert into customers (name) with recursive g (n) as"
-        " (select 1 union all select n + 1 from g where n < 900) select concat('c', n) from g",
+        f"insert into customers (name) select concat('c', n) from {count_to(900)} g",
         "create table `Order Lines` (id int auto_increment primary key, customer_id int,"
         " qty int, note text character set utf8mb4, twice int generated always as (qty * 2) stored,"
         " constraint positive check (qty > 0),"
@@ -259,8 +259,32 @@ def test_restore_by_hand(tmp_path, source, scratch, shop, names):
     assert again.returncode != 0 and b"already exists" in again.stderr  # nothing is replaced
 
 
+def misreads_names(source) -> bool:
+    if source.mariadb or source.number >= (8, 0):
+        return False
+    return program_version(find_program("dump", False), False) >= (8, 0)
+
+
+def test_names_that_new_programs_cannot_pass_on(tmp_path, source, scratch, names):
+    if not misreads_names(source):
+        pytest.skip("these programs fit the server")
+    db = names("odd")
+    source.run(f"create database {db}", f"create table {db}.`größe` (id int)")
+    cfg = make_config(tmp_path, source, scratch, db)
+    assert "use those of MySQL 5.7" in failed_backup(cfg)
+    assert "use those of MySQL 5.7" in invoke(write_config(tmp_path, cfg), "doctor", code=1)
+    source.run(f"drop table {db}.`größe`", f"create table {db}.t (`größe` int) comment 'größe'")
+    source.run(f"insert into {db}.t values (5)")
+    copy = names("copy")
+    invoke(write_config(tmp_path, cfg), "backup")
+    invoke(tmp_path / "backup-guard.yml", "restore", "-d", db, "--to", source.dsn, "--as", copy)
+    shown = [source.run(f"show create table {name}.t")[0][1] for name in (db, copy)]
+    assert shown[0] == shown[1] and "größe" in shown[1]
+
+
 def test_all_databases_and_odd_names(tmp_path, source, scratch, names):
-    wanted = [names(n) for n in ("a/b", "a_b", "Ünï `name", "-dash", "with.dot", "per%cent")]
+    odd = "Uni `name" if misreads_names(source) else "Ünï `name"
+    wanted = [names(n) for n in ("a/b", "a_b", odd, "-dash", "with.dot", "per%cent")]
     for number, name in enumerate(wanted):
         source.run(
             f"create database {quote(name)}",
@@ -291,8 +315,7 @@ def test_writing_goes_on_during_the_backup(tmp_path, source, scratch, names):
         f"create table {db}.b (id int primary key)",
     )
     source.run(
-        "insert into a (pad) with recursive g (n) as (select 1 union all select n + 1 from g where"
-        " n < 300) select 'x' from g a join g b",
+        f"insert into a (pad) select 'x' from {count_to(300)} a join {count_to(300)} b",
         "insert into b select id from a",
         database=db,
     )
@@ -462,8 +485,12 @@ def test_a_dump_with_fewer_rows_than_the_server_fails(tmp_path, source, scratch,
 # ----------------------------------------------------------------------------- rights
 
 
+def has_roles(server) -> bool:
+    return server.mariadb or server.number >= (8, 0)
+
+
 def test_a_user_who_cannot_see_everything_gets_an_error(tmp_path, source, scratch, shop, names):
-    user = names("limited")
+    user = names("few")
     source.run(
         f"create user {user}@'%' identified by 'limited-password-1'",
         f"grant select, show view on {shop}.* to {user}@'%'",
@@ -480,6 +507,8 @@ def test_a_user_who_cannot_see_everything_gets_an_error(tmp_path, source, scratc
 
 
 def test_rights_that_come_from_a_role(tmp_path, source, scratch, shop, names):
+    if not has_roles(source):
+        pytest.skip("this server has no roles")
     user, role = names("person"), names("role")
     target = user if source.mariadb else f"{user}@'%'"
     source.run(
@@ -502,7 +531,9 @@ def test_rights_that_come_from_a_role(tmp_path, source, scratch, shop, names):
 @pytest.mark.parametrize("moment", ["show create user", "show grants for"])
 def test_account_dropped_while_they_are_read(source, names, monkeypatch, moment):
     """That happens on a live server, and must not spoil the backup."""
-    leaving, staying = names("leaving"), names("staying")
+    if "create" in moment and not source.mariadb and source.number < (5, 7):
+        pytest.skip("this server cannot show how an account was created")
+    leaving, staying = names("gone"), names("here")
     source.run(f"create user {leaving}@'%'", f"create user {staying}@'%'")
     real = mysql.query
 
@@ -527,20 +558,25 @@ def test_accounts_can_be_restored(tmp_path, source, scratch, shop, names, passwo
     user, role = names("clerk"), names("staff")
     password = mysql_servers.USER_PASSWORD
     source.run(
-        f"create role {role}",
-        f"grant select on {shop}.* to {role}",
         "create user {}@'%' identified by '{}'".format(user, password.replace("\\", "\\\\")),
         f"grant insert on {shop}.customers to {user}@'%'",
-        f"grant {role} to {user}@'%'",
-        f"set default role {role} for {user}@'%'"
-        if source.mariadb
-        else f"alter user {user}@'%' default role {role}",
+        f"grant select on {shop}.* to {user}@'%' with grant option",
     )
+    if has_roles(source):
+        source.run(
+            f"revoke select on {shop}.* from {user}@'%'",
+            f"create role {role}",
+            f"grant select on {shop}.* to {role}",
+            f"grant {role} to {user}@'%'",
+            f"set default role {role} for {user}@'%'"
+            if source.mariadb
+            else f"alter user {user}@'%' default role {role}",
+        )
     settings = {"include_globals": True, "include_role_passwords": passwords}
     run = good_backup(make_config(tmp_path, source, scratch, shop, backup=settings))
     accounts = (run.path / "globals.sql").read_text()
     mine = [ln for ln in accounts.splitlines() if user in ln or role in ln]
-    assert len(mine) >= 5
+    assert len(mine) >= (5 if has_roles(source) else 4)
     scratch.run(f"create database {shop}", f"create table {shop}.customers (id int)")
     scratch.run(*(ln.rstrip(";") for ln in mine))
     from dataclasses import replace
@@ -552,13 +588,15 @@ def test_accounts_can_be_restored(tmp_path, source, scratch, shop, names, passwo
         if passwords:
             with login.connect() as conn:
                 assert query(conn, f"select count(*) from {shop}.customers") == [(0,)]
-                assert role in query(conn, "select current_role()")[0][0]
+                if has_roles(source):
+                    assert role in query(conn, "select current_role()")[0][0]
         else:
-            assert not re.search(r"AS 0x|PASSWORD '\*|USING '", accounts)
+            unknown = accounts.replace("'*" + 40 * "0" + "'", "")
+            assert not re.search(r"AS 0x|AS '|PASSWORD '\*|USING '", unknown)
             with pytest.raises(Exception, match="locked|denied"), login.connect():
                 pass
     finally:
-        for server in (source, scratch):
+        for server in (source, scratch) if has_roles(source) else ():
             server.run(f"drop role {role}")
 
 
@@ -569,6 +607,8 @@ def test_application_timeouts_do_not_cut_a_backup_short(tmp_path, source, scratc
     variable, value = (
         ("max_statement_time", "0.001") if source.mariadb else ("max_execution_time", "1")
     )
+    if not source.mariadb and source.number < (5, 7):
+        pytest.skip("this server has no such limit")
     source.run(
         "create table many (id int auto_increment primary key, pad char(200) default 'x')",
         "insert into many (pad) select 'x' from customers a join customers b limit 200000",
@@ -645,6 +685,11 @@ def test_a_schema_change_during_the_dump_is_noticed(tmp_path, source, scratch, s
 
 
 def test_schema_changes_can_be_made_to_wait(tmp_path, source, scratch, shop, monkeypatch):
+    if not source.mariadb and source.number < (8, 0):
+        cfg = make_config(tmp_path, source, scratch, shop, backup={"block_ddl": True})
+        assert "needs MySQL 8.0" in failed_backup(cfg)
+        assert "needs MySQL 8.0" in invoke(write_config(tmp_path, cfg), "doctor", code=1)
+        return
     if (
         source.mariadb
         and source.run(
@@ -662,6 +707,18 @@ def test_schema_changes_can_be_made_to_wait(tmp_path, source, scratch, shop, mon
     assert source.run("select count(extra) from customers", database=shop)[0][0] == 0
     monkeypatch.undo()
     proven(cfg, run)
+
+
+def test_an_old_server_cannot_be_copied(tmp_path, source, scratch, shop):
+    if source.mariadb or source.number >= (8, 0):
+        pytest.skip("this server can be copied")
+    cfg = make_config(tmp_path, source, scratch, shop, physical={})
+    path = tmp_path / "backup-guard.yml"
+    path.write_text(yaml.safe_dump(cfg.model_dump(mode="json", exclude_defaults=True)))
+    for command in (("doctor",), ("backup", "--type", "physical")):
+        output = " ".join(invoke(path, *command, code=1).split())
+        assert "need MySQL 8.0.17 or newer" in output and "use dumps" in output
+    invoke(path, "backup", "--type", "logical")
 
 
 # ----------------------------------------------------------------------------- options

@@ -65,7 +65,6 @@ testpaths = ["tests"]
 markers = [
   "integration: starts real PostgreSQL servers (see tests/clusters.py)",
   "mysql: needs two MySQL or MariaDB servers (see tests/mysql_servers.py)",
-  "too_new: for client programs that are newer than the server",
   "oracle: needs two Oracle databases (see tests/oracle_servers.py)",
 ]
 

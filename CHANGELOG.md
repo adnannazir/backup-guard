@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.10.0
+
+Backups of **MySQL 5.5, 5.6 and 5.7**, with restore tests and recovery to an exact moment. Configs work as
+before.
+
+If you use `binlog` with MySQL, any version, update: see the first point under Fixed.
+
+### Added
+
+- MySQL 5.5, 5.6 and 5.7 as source and as scratch server. Read [what they do not
+  get](docs/mysql.md#mysql-55-56-and-57): copies of the whole server and `block_ddl` need MySQL 8.0.
+- The Docker image `mysql-5.7`, with the client programs of that version.
+- Dumps and the binary log of MySQL 5.x can be restored on MySQL 8.0, so its scratch server can show whether
+  [a move to 8.0](docs/mysql.md#moving-to-mysql-80) works with your data.
+- A clear error when a server speaks only a kind of TLS that is no longer safe.
+
+### Fixed
+
+- With `binlog`, a backup of a busy MySQL server could hold up other statements. While one statement waited
+  for a row that another transaction had locked, everybody who used the same table waited as well, until that
+  was over: up to 50 seconds with the default settings, again for each attempt. `mysqldump` stops the writes in
+  this way when it is asked for its position. Now backup-guard does that itself, and lets go after a second.
+- With `binlog`, the programs may be newer than the server: `mysqldump` 8.4 and later can be used for MySQL 8.0.
+
+
 ## 0.9.0
 
 **Encrypted local backups**: dumps, copies of whole servers, WAL and binary log, for all databases. Configs work

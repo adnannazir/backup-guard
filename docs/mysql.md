@@ -4,17 +4,75 @@
 
 | Server | Versions tested |
 | --- | --- |
-| MySQL | 8.0, 8.4, 9.7, 26.10 |
+| MySQL | 5.5, 5.6, 5.7, 8.0, 8.4, 9.7, 26.10 |
 | MariaDB | 10.11, 11.4, 11.8, 12.3 |
 
 backup-guard uses the client programs of the database: `mysqldump` and `mysql`, or `mariadb-dump`
-and `mariadb`. They have to be of the server's version or newer. The two families are not mixed:
+and `mariadb`. They have to be of the server's version or newer. For [MySQL 5.x](#mysql-55-56-and-57),
+that means programs of 5.7 or 8.0. The two families are not mixed:
 use `engine: mysql` with MySQL's programs and `engine: mariadb` with MariaDB's.
 [Copies of the whole server](#copies-of-the-whole-server) also need the server program, of the same
-version. The Docker images have all of them.
+version. The Docker images have all of them, except that the one for MySQL 5.7 has no server program,
+because a server that old cannot be copied.
 
 Percona Server, Amazon RDS, Aurora and other managed services speak the same language, but have not
 been tested. `backup-guard doctor` and a restore test show you whether yours works.
+
+## MySQL 5.5, 5.6 and 5.7
+
+Dumps, restore tests, [recovery to an exact moment](mysql-point-in-time.md), encryption and off-site copies
+work as they do for MySQL 8. Tested with 5.5.62, 5.6.51 and 5.7.44, the last release of each. MySQL 5.1 and
+older are refused.
+
+**These servers get no security updates any more**: 5.5 since 2018, 5.6 since 2021, 5.7 since 2023. Good
+backups do not change that. They do make [the move to 8.0](#moving-to-mysql-80) easier to try.
+
+What an old server does not get:
+
+| | 5.5 | 5.6 | 5.7 |
+| --- | --- | --- | --- |
+| [Copies of the whole server](#copies-of-the-whole-server): `physical` ends with an error | no | no | no |
+| `backup.block_ddl`: the backup ends with an error | no | no | no |
+| Recovery to a time | whole seconds | whole seconds | whole seconds |
+| Checksums in the binary log. Without them, only damage to backup-guard's own files is noticed | no | yes | yes |
+
+**Which programs.** In Docker, use the image `mysql-5.7` for all three. It exists for x86-64 only.
+Its `mysqldump` and `mysql` need an OpenSSL (1.0.2) that gets no updates any more; nothing else in the image
+uses that. The image `mysql-8.0` works as well, with one exception: programs of 8.0 and newer cannot pass on names of
+databases, tables, routines, triggers or events with letters such as `ü`, unless the server's character
+set is `utf8` or `utf8mb4`. backup-guard then stops with an error, and `doctor` names the first one. Values,
+names of columns and comments are not affected. Without Docker, `mysqldump` 5.7 or 8.0 has to be
+installed. The one that came with a 5.5 or 5.6 server is too old.
+
+**Encrypted connections.** MySQL 5.5 speaks only an old kind of TLS that is no longer safe. If it has a
+certificate, set `sslmode: disable`, and let nothing but a network that you trust lie between it and
+backup-guard. This concerns the scratch server too.
+
+**Accounts of 5.5 and 5.6.** These servers cannot lock an account. So without `include_role_passwords`,
+`globals.sql` gives each one a password that nobody knows, instead of locking it. Load the file with
+`mysql --force`, because it cannot skip accounts that exist: it reports an error for them and changes only
+their rights. The file fits servers up to 5.7. On 8.0, create these accounts anew.
+
+**The binary log** is off by default, and before 5.7.7 it holds statements instead of rows. For recovery to
+an exact moment, set `log_bin`, `server_id` and `binlog_format = ROW`, and restart the server.
+
+### Moving to MySQL 8.0
+
+A dump of MySQL 5.x can be restored on 8.0, and so can the binary log after it. So the scratch server may
+be of version 8.0. Then each restore test, and with `binlog` each recovery test, also tells you whether 8.0
+takes your data:
+
+```yaml
+restore_test:
+  target: "host=scratch-mysql-8.0 user=root"
+```
+
+Use the programs of 8.0 for that. backup-guard takes care of what 8.0 decides in another way: the mode
+`NO_AUTO_CREATE_USER`, which it refuses, how a plain `TIMESTAMP` column behaves, and which collation
+`utf8mb4` has when none is named. Whether your application works with 8.0 is another question. MySQL's own
+upgrade checker (`util.checkForServerUpgrade()` in MySQL Shell) looks for what has changed.
+
+Take the first step to 8.0, not to 8.4 or later. That has not been tested here.
 
 ## The backup user
 
@@ -86,7 +144,7 @@ Two things are the same for both systems:
 
 ### MySQL
 
-backup-guard uses MySQL's own clone plugin. The copy comes over the network, through the same port as
+backup-guard uses MySQL's own clone plugin, which came with version 8.0.17. The copy comes over the network, through the same port as
 everything else, so backup-guard can run anywhere. Needed once on the server:
 
 ```sql
@@ -193,7 +251,7 @@ MariaDB's image has no binary log unless you ask for it.
 `CREATE`, `ALTER` and `DROP` during a dump can spoil it. backup-guard compares the tables and other
 objects before and after, and fails when something was added or removed. An `ALTER` that keeps the
 numbers equal may not be noticed. If your applications change tables at any time, for example with
-migrations at night, set `backup.block_ddl: true`. Such statements then wait, on the whole server, until the dump of the current database has
+migrations at night, set `backup.block_ddl: true` (MySQL 8.0 or newer, MariaDB). Such statements then wait, on the whole server, until the dump of the current database has
 finished. Reading and writing rows goes on.
 
 ## Restoring

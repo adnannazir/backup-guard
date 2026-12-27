@@ -17,7 +17,7 @@ import re
 import struct
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -41,9 +41,11 @@ from .binlog import (
     Event,
     Position,
     Series,
+    checks_itself,
+    written_by,
 )
 from .binlog_unpack import payload_events, plain_rows
-from .mysqltools import SYSTEM_DATABASES, query, quote
+from .mysqltools import SYSTEM_DATABASES, query, quote, server_version
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +55,9 @@ CHUNK = 8 * 1024 * 1024
 _END_OF_STATEMENT = 1
 _NO_TABLE = 0xFFFFFF  # MariaDB ends a statement with an event for no table
 _STANDALONE, _PREPARED_XA = 1, 64  # flags of a transaction in MariaDB
+# POSTGRESQL, ORACLE, MSSQL, DB2, MAXDB, NO_KEY_OPTIONS, NO_TABLE_OPTIONS, NO_FIELD_OPTIONS,
+# MYSQL323, MYSQL40 and NO_AUTO_CREATE_USER
+_GONE_MODES = 0x3FF00 | 1 << 28
 _START_ALTER, _ROLLBACK_ALTER = 2, 8
 # What the server says when a view reads something that is not there.
 _VIEW_ERRORS = (1049, 1146, 1305, 1356)
@@ -69,6 +74,10 @@ class Goal:
         if self.time:
             return self.time.isoformat(sep=" ")
         return str(self.position) if self.position else "the end of the binary log"
+
+
+class _TooLate(Exception):
+    """The transaction that has just been read was committed after the goal."""
 
 
 def committed_at(event: Event) -> datetime:
@@ -217,15 +226,25 @@ class Sink:
 
 
 class ServerSink(Sink):
-    def __init__(self, conn: Any, mariadb: bool, before_create: Callable[[str], None]) -> None:
+    def __init__(
+        self,
+        conn: Any,
+        mariadb: bool,
+        before_create: Callable[[str], None],
+        explicit_timestamps: bool = False,
+    ) -> None:
         super().__init__()
         self.conn, self.mariadb = conn, mariadb
+        self.explicit = explicit_timestamps  # explicit_defaults_for_timestamp of MySQL 5.x
         self.before_create = before_create
         self._open = False
         self._settings = b""
         self._collations: dict[int, tuple[str, str]] = {}
+        # Settings that servers before 8.0 did not write into the log.
+        self.implied: dict[str, object] = {}
         query(conn, "set session sql_log_bin = 0")
-        if not mariadb:
+        self.version = server_version(conn) or ()
+        if self.version >= (8, 0, 13):
             query(conn, "set session sql_require_primary_key = 0")
 
     def _send(self, statement: bytes) -> None:
@@ -236,10 +255,20 @@ class ServerSink(Sink):
         # Flags and the start of a server mean nothing here, and would only confuse.
         body = event.body[:52] + bytes(4) + event.body[56:]
         clean = Event(FORMAT, event.timestamp, event.server_id, 0, 0, body)
-        # A format description always has a checksum.
-        self._send(b"BINLOG '" + base64.b64encode(clean.packed(True)) + b"'")
-        if not self.mariadb:  # the transactions get no identifiers, or new ones
+        own = checks_itself(clean.packed(False))
+        self._send(b"BINLOG '" + base64.b64encode(clean.packed(own)) + b"'")
+        self.implied = self._not_in_the_log(written_by(body))
+        if self.version >= (5, 6):  # the transactions get no identifiers, or new ones
             self._send(b"SET @@session.gtid_next = 'AUTOMATIC'")
+
+    def _not_in_the_log(self, original: tuple[int, ...] | None) -> dict[str, object]:
+        """MySQL 8.0 has other defaults than the servers before it, which its replicas know too."""
+        if original is None or original >= (8, 0) or self.version < (5, 7):
+            return {}
+        implied: dict[str, object] = {"explicit_defaults_for_timestamp": int(self.explicit)}
+        if self.version >= (8, 0, 11):
+            implied["default_collation_for_utf8mb4"] = "utf8mb4_general_ci"
+        return implied
 
     def rows(self, rows: Rows) -> None:
         if not self._open:
@@ -273,7 +302,8 @@ class ServerSink(Sink):
             self._send(settings)
             self._settings = settings
         micros = query.number(128 if self.mariadb else 13) or 0
-        self._send(f"SET @@session.timestamp = {event.timestamp}.{micros:06d}".encode())
+        fraction = f".{micros:06d}" if micros else ""  # MySQL 5.5 takes whole seconds only
+        self._send(f"SET @@session.timestamp = {event.timestamp}{fraction}".encode())
         try:
             self._send(query.sql)
         except self.conn.Error as exc:
@@ -305,7 +335,7 @@ class ServerSink(Sink):
             "foreign_key_checks": int(not flags & 1 << 26),
             "unique_checks": int(not flags & 1 << 27),
             "sql_auto_is_null": int(bool(flags & 1 << 14)),
-            "sql_mode": query.number(1) or 0,
+            "sql_mode": self._sql_mode(query.number(1) or 0),
             "auto_increment_increment": step[0],
             "auto_increment_offset": step[1],
             "character_set_client": client,
@@ -322,6 +352,7 @@ class ServerSink(Sink):
             if client in self._known_collations():
                 values["character_set_client"] = self._known_collations()[client][0]
         else:
+            values |= self.implied
             for name, key in (
                 ("explicit_defaults_for_timestamp", 16),
                 ("default_collation_for_utf8mb4", 18),
@@ -330,6 +361,10 @@ class ServerSink(Sink):
                 if (number := query.number(key)) is not None:
                     values[name] = number
         return ("SET " + ", ".join(f"@@session.{k} = {v}" for k, v in values.items())).encode()
+
+    def _sql_mode(self, mode: int) -> int:
+        """Without the modes that MySQL 8.0 does not have any more, and refuses."""
+        return mode & ~_GONE_MODES if self.version >= (8, 0) else mode
 
     def _mariadb_session(self, query: sql.Query, flags: int) -> dict[str, object]:
         values: dict[str, object] = {
@@ -386,6 +421,10 @@ class Replayer:
         self.mariadb = mariadb
         self.result = Replayed()
         self._checksum = False
+        # Before 8.0, MySQL writes the time of a commit at its end only, in whole seconds, and
+        # 5.5 and 5.6 have nothing that announces a transaction.
+        self._old = False
+        self._moment: datetime | None = None
         self._assembler = Assembler(False)
         self._begin()
         self._batch = Rows()  # of finished transactions, not sent yet
@@ -394,6 +433,9 @@ class Replayer:
 
     def _begin(self, event: Event | None = None) -> None:
         self._group = event
+        if self._old and self._moment:  # it may turn out to be too late
+            skipped, created = [*self.result.skipped], [*self.result.created]
+            self._before = replace(self.result, skipped=skipped, created=created)
         self._explicit = False  # BEGIN was seen
         self._standalone = False  # MariaDB: one statement and nothing else
         self._ignore = False
@@ -421,15 +463,26 @@ class Replayer:
         return bool(body[at] & (_START_ALTER | _ROLLBACK_ALTER))
 
     def run(self, start: Position, goal: Goal) -> Replayed:
+        try:
+            self._read(start, goal)
+        except _TooLate:  # forget what was found in it
+            self.result = replace(self._before, found=True, reached=self.result.reached)
+        self._unfinished()
+        self._flush()
+        self.sink.commit()
+        self.result.left_open = len(self._prepared)
+        return self.result
+
+    def _read(self, start: Position, goal: Goal) -> None:
         said = time.monotonic()
-        moment = goal.time
+        self._moment = moment = goal.time
         if moment and self.mariadb:  # nobody can tell what was first within a second
             moment = moment.replace(microsecond=0)
         for event in self._events(start, goal.position):
-            if event.type in GTIDS:
+            if event.type in GTIDS or self._begins(event):
                 self._unfinished()
-                when = committed_at(event)
-                if (moment and when >= moment) or (goal.position and event.at >= goal.position):
+                late = moment and not self._old and committed_at(event) >= moment
+                if late or (goal.position and event.at >= goal.position):
                     self.result.found = True
                     break
                 self._begin(event)
@@ -446,11 +499,17 @@ class Replayer:
                 said = time.monotonic()
                 until = self.result.last[0] if self.result.last else ""
                 log.info("  at %s %s", event.at, until)
-        self._unfinished()
-        self._flush()
-        self.sink.commit()
-        self.result.left_open = len(self._prepared)
-        return self.result
+
+    def _begins(self, event: Event) -> bool:
+        return self._old and self._group is None and event.type == QUERY
+
+    def _ends(self, event: Event) -> None:
+        """Called before anything of a transaction is counted or sent for good."""
+        if self._old and self._moment and self._when(event) >= self._moment.replace(microsecond=0):
+            raise _TooLate
+
+    def _when(self, last: Event) -> datetime:
+        return EPOCH + timedelta(seconds=last.timestamp) if self._old else committed_at(self._group)
 
     def _events(self, start: Position, stop: Position | None) -> Iterator[Event]:
         for event in self.series.events(start):
@@ -475,6 +534,8 @@ class Replayer:
             self._flush()
             self._checksum = _has_checksums(self.series, event)
             self._assembler = Assembler(self._checksum)
+            version = None if self.mariadb else written_by(event.body)
+            self._old = version is not None and version < (8, 0)
             self.sink.format(event, self._checksum)
         elif kind == INCIDENT:
             raise BinlogError(f"the server says that its log has a gap at {event.at}")
@@ -520,6 +581,7 @@ class Replayer:
             self._batch, self._batched = Rows(), 0
 
     def _commit(self, event: Event) -> None:
+        self._ends(event)
         if self._direct:
             self._send_mine()
             self.sink.commit()
@@ -533,7 +595,7 @@ class Replayer:
     def _end(self, event: Event) -> None:
         if self._group:
             self.result.transactions += self._touched
-            self.result.last = (committed_at(self._group), self._group.at)
+            self.result.last = (self._when(event), self._group.at)
         self._group = None
         self._ignore = False
         if event.size:
@@ -548,6 +610,7 @@ class Replayer:
     # -- transactions of a transaction manager
 
     def _prepare(self, event: Event) -> None:
+        self._ends(event)
         one_phase, form, first, second = struct.unpack_from("<BIII", event.body)
         name = event.body[13 : 13 + first + second]
         if one_phase:
@@ -560,6 +623,7 @@ class Replayer:
 
     def _finish_xa(self, event: Event, text: str) -> None:
         key = _xa_key(text)
+        self._ends(event)
         held = self._prepared.pop(key, None)
         if not text.upper().startswith("XA COMMIT"):
             self._end(event)
@@ -588,6 +652,8 @@ class Replayer:
         if statement.kind == sql.TRANSACTION:
             self._control(event, parsed, statement)
             return
+        if not self._explicit:
+            self._ends(event)
         self._statement(event, parsed, statement)
         inside = self._explicit or (self.mariadb and not self._standalone)
         if not inside:
@@ -603,6 +669,7 @@ class Replayer:
                 self._finish_xa(event, text)
             return
         if statement.verb == "ROLLBACK" and len(text.split()) == 1:
+            self._ends(event)
             if self._touched:  # there may be tables that know no transactions
                 self._send_mine()
                 self.sink.rollback()
