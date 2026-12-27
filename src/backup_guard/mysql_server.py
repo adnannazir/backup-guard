@@ -26,7 +26,7 @@ from typing import Any
 
 from .mysqltools import Endpoint, _program_env, query
 from .secrets import mask, register
-from .tools import ToolError
+from .tools import ToolError, is_program
 
 log = logging.getLogger(__name__)
 
@@ -83,7 +83,7 @@ def _candidates(mariadb: bool, configured: Path | None) -> Iterable[Path]:
     for folder in filter(None, folders):
         for name in _names(mariadb):
             path = Path(folder) / name
-            if path not in seen and path.is_file() and os.access(path, os.X_OK):
+            if path not in seen and is_program(path):
                 seen.add(path)
                 yield path
 

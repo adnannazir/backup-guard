@@ -23,6 +23,7 @@ If you use `binlog` with MySQL, any version, update: see the first point under F
   was over: up to 50 seconds with the default settings, again for each attempt. `mysqldump` stops the writes in
   this way when it is asked for its position. Now backup-guard does that itself, and lets go after a second.
 - With `binlog`, the programs may be newer than the server: `mysqldump` 8.4 and later can be used for MySQL 8.0.
+- A folder on the `PATH` that backup-guard may not look into no longer stops the search for the server programs.
 
 
 ## 0.9.0

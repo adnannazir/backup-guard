@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -235,6 +236,23 @@ def test_find_server(tmp_path, monkeypatch):
         find_server(False, "9.7.1")
     with pytest.raises(ToolError, match=r"MariaDB 11\.4 where"):
         find_server(True, "11.4.1-MariaDB")
+
+
+def test_find_server_skips_a_folder_it_may_not_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(mysql_server, "_FOLDERS", ())
+    closed, good = tmp_path / "closed", tmp_path / "good"
+    fake(closed, "mysqld", "8.4.13")
+    fake(good, "mysqld", "8.4.5")
+    is_file = Path.is_file
+
+    def refuse(path, *args, **kwargs):
+        if path.parent == closed:
+            raise PermissionError(13, "Permission denied", str(path))
+        return is_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", refuse)
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (closed, good, "/bin", "/usr/bin"))))
+    assert find_server(False, "8.4.3").path.parent == good
 
 
 def test_numbers():

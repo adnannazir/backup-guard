@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Protocol
 
 from .secrets import mask, register
@@ -44,6 +45,13 @@ def find_tool(name: str) -> str:
     if not path:
         raise ToolError(f"{name} not found on PATH; install the client programs of the database")
     return path
+
+
+def is_program(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:  # a folder on the PATH that this user may not look into
+        return False
 
 
 def run_tool(

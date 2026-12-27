@@ -38,7 +38,7 @@ from .physical import ArchiveError, point_tablespaces, tablespace_oid
 from .recovery import own_tablespaces
 from .restore_test import RestoreTestError, _check, log_checks, run_sql_checks
 from .secrets import mask
-from .tools import ToolError, run_tool
+from .tools import ToolError, is_program, run_tool
 from .wal import WalError
 
 log = logging.getLogger(__name__)
@@ -101,7 +101,7 @@ def program_folders(major: int, configured: Path | None = None) -> list[Path]:
 def find_bin_dir(major: int, configured: Path | None = None) -> Path:
     """The folder with the server programs of this major version."""
     for folder in program_folders(major, configured):
-        if all((folder / tool).is_file() for tool in SERVER_TOOLS):
+        if all(is_program(folder / tool) for tool in SERVER_TOOLS):
             if tool_major_version(str(folder / "postgres")) == major:
                 return folder
     where = str(configured) if configured else "the usual folders or on PATH"

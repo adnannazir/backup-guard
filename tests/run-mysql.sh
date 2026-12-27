@@ -16,6 +16,7 @@ net=backup-guard-test-$$
 password=test-only-password
 
 tools=$(mktemp -d)
+chmod 755 "$tools"  # the tests run as another user
 
 cleanup() {
   docker rm -fv "$net-source" "$net-scratch" "$net-s3" >/dev/null 2>&1 || true
