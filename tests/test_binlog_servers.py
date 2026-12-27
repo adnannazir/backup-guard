@@ -30,7 +30,7 @@ from backup_guard.binlog_replay import Goal
 from backup_guard.binlog_stream import server_position
 from backup_guard.cli import main
 from backup_guard.config import Config, load_config
-from backup_guard.crypto import generate_key, keyring
+from backup_guard.crypto import decrypt_file, generate_key, is_sealed, keyring, plain_name
 from backup_guard.cycle import do_restore_test
 from backup_guard.doctor import examine
 from backup_guard.manifest import list_runs, utcnow
@@ -1081,7 +1081,13 @@ def test_by_hand(cfg, source, scratch, shops, receiving, tmp_path):
 
     folder = tmp_path / "by-hand"
     folder.mkdir()
-    pieces = max(archive_of(cfg).glob("2*"))
+    pieces, dump = max(archive_of(cfg).glob("2*")), run.path / "one.sql.gz"
+    if sealed := [path for path in (*pieces.iterdir(), *run.path.iterdir()) if is_sealed(path)]:
+        opened = tmp_path / "opened"
+        shutil.copytree(pieces, opened, ignore=shutil.ignore_patterns("*.age"))
+        for path in sealed:
+            decrypt_file(path, opened / plain_name(path.name), keyring.keys())
+        pieces, dump = opened, opened / dump.name
     for number in sorted({path.name.split(".")[1] for path in pieces.iterdir()}):
         name = f"{folder}/binlog.{number}"
         if list(pieces.glob(f"binlog.{number}.*.gz")):
@@ -1092,11 +1098,11 @@ def test_by_hand(cfg, source, scratch, shops, receiving, tmp_path):
     where = scratch.endpoint
     program = "mariadb" if source.mariadb else "mysql"
     client = f"{program} -h {where.host} -P {where.port} -u {where.user}"
-    line = shell(f"gunzip -c {run.path}/one.sql.gz | grep -a LOG_POS")
+    line = shell(f"gunzip -c {dump} | grep -a LOG_POS")
     file, position = re.search(r"LOG_FILE='(.+?)', \w+_LOG_POS=(\d+)", line).groups()
     files = " ".join(str(path) for path in sorted(folder.iterdir()) if path.name >= file)
     scratch.run("create database one")
-    shell(f"gunzip -c {run.path}/one.sql.gz | {client} one")
+    shell(f"gunzip -c {dump} | {client} one")
     shell(f"{tool} --database=one --start-position={position} {files} | {client}")
     wanted = {key: value for key, value in expected.items() if key[0] == "one"}
     assert difference(state_of(scratch), wanted) == []
