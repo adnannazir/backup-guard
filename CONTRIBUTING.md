@@ -69,8 +69,9 @@ themselves are skipped then.
    The address of the package in `README.md` and `docs/restore.md` has the version, too.
 2. Rehearse it: push the commit to a branch such as `release/0.6.1`. This runs all tests, builds the
    package, and builds and tries every image, but publishes nothing.
-3. Push the tag: `git tag v0.6.1 && git push origin v0.6.1`. This does the same again, and then
-   publishes the images on ghcr.io, and a release on GitHub with the package.
+3. Push the tag: `git tag v0.6.1 && git push origin v0.6.1`. Or make a release with a new tag on GitHub, and
+   leave its text empty. This does the same again, and then publishes the images on ghcr.io, and the package
+   with the release on GitHub.
 
 The package is not on PyPI. To publish the next versions there too, PyPI has to know the workflow once: a
 [trusted publisher](https://docs.pypi.org/trusted-publishers/) for the project `backup-guard` with this

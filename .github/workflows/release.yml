@@ -124,5 +124,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 .github/release-notes.py "$VERSION" > notes.md
-          gh release create "v$VERSION" dist/* --verify-tag --title "backup-guard $VERSION" \
-            --notes-file notes.md
+          # A tag made on GitHub's own page comes with a release. That one gets the words and files.
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            gh release edit "v$VERSION" --title "backup-guard $VERSION" --notes-file notes.md
+            gh release upload "v$VERSION" dist/* --clobber
+          else
+            gh release create "v$VERSION" dist/* --verify-tag --title "backup-guard $VERSION" \
+              --notes-file notes.md
+          fi
