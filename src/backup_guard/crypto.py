@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import IO, Any
 
-from .tools import ToolError
+from .tools import ToolError, part_of
 
 SUFFIX = ".age"
 _CHUNK = 1024 * 1024
@@ -41,9 +41,7 @@ def _pyrage():
         import pyrage.ssh
         import pyrage.x25519
     except ImportError as exc:
-        raise CryptoError(
-            "encryption needs the pyrage package: pip install 'backup-guard[encryption]'"
-        ) from exc
+        raise CryptoError(f"encryption needs the pyrage package. {part_of('encryption')}") from exc
     return pyrage
 
 

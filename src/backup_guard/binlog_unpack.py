@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from typing import IO, Any
 
 from .binlog import HEADER_SIZE, PACKED_ROWS, BinlogError, Event, read_event, split_header
+from .tools import part_of
 
 
 def inflate(packed: bytes) -> bytes:
@@ -62,7 +63,7 @@ def _zstd(raw: bytes) -> IO[bytes]:
     except ImportError:
         raise BinlogError(
             "the server compresses its log (binlog_transaction_compression), and reading that "
-            "needs the zstandard package: pip install 'backup-guard[mysql]'"
+            f"needs the zstandard package. {part_of('mysql')}"
         ) from None
 
 

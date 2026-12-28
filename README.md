@@ -112,8 +112,11 @@ The images are for x86-64 and ARM64; `mysql-5.7` is for x86-64 only. To stay on 
 **pip.** Needs the client programs of your database on the PATH. For Oracle, none are needed:
 
 ```bash
-pipx install "backup-guard[all]"      # or, in a virtual environment: pip install "backup-guard[all]"
+pipx install "backup-guard[all] @ https://github.com/adnannazir/backup-guard/releases/download/v0.10.0/backup_guard-0.10.0-py3-none-any.whl"
 ```
+
+In a virtual environment, use `pip install` with the same address. The package comes from the
+[release](https://github.com/adnannazir/backup-guard/releases) here; it is not on PyPI.
 
 `[all]` brings support for MySQL, MariaDB and Oracle, S3 and encryption. Without it, you get PostgreSQL and
 local backups. Run it as an ordinary user such as `postgres`, not as root.

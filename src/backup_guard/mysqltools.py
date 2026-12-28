@@ -23,7 +23,7 @@ from urllib.parse import unquote, urlsplit
 
 from .config import SourceConfig
 from .secrets import child_env, mask, register
-from .tools import ToolError, find_tool, password_from
+from .tools import ToolError, find_tool, part_of, password_from
 
 log = logging.getLogger(__name__)
 
@@ -191,9 +191,7 @@ def _driver() -> Any:
     try:
         import pymysql
     except ImportError:
-        raise ToolError(
-            "MySQL and MariaDB need the PyMySQL package: pip install 'backup-guard[mysql]'"
-        ) from None
+        raise ToolError(f"MySQL and MariaDB need the PyMySQL package. {part_of('mysql')}") from None
     return pymysql
 
 

@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit
 
 from .config import SourceConfig
 from .secrets import mask, register
-from .tools import ToolError, password_from
+from .tools import ToolError, part_of, password_from
 
 log = logging.getLogger(__name__)
 
@@ -44,9 +44,7 @@ def _driver() -> Any:
     try:
         import oracledb
     except ImportError:
-        raise ToolError(
-            "Oracle needs the oracledb package: pip install 'backup-guard[oracle]'"
-        ) from None
+        raise ToolError(f"Oracle needs the oracledb package. {part_of('oracle')}") from None
     return oracledb
 
 

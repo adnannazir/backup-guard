@@ -1,7 +1,8 @@
 name: Release
 
-# A tag like v0.6.1 publishes that version: the package on PyPI, the images on ghcr.io, and a
-# release here. A branch like release/0.6.1 does the same work, but publishes nothing.
+# A tag like v0.6.1 publishes that version: the images on ghcr.io, and a release here with the
+# package. It goes to PyPI as well, once the repository variable PUBLISH_TO_PYPI is "true".
+# A branch like release/0.6.1 does the same work, but publishes nothing.
 # CONTRIBUTING.md has the steps.
 on:
   push:
@@ -87,7 +88,7 @@ jobs:
 
   pypi:
     needs: [version, images]
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && vars.PUBLISH_TO_PYPI == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -102,7 +103,11 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   release:
-    needs: [version, pypi]
+    needs: [version, images, pypi]
+    # Without PyPI, that job is skipped, and this one runs all the same.
+    if: >-
+      !cancelled() && github.ref_type == 'tag' && needs.images.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.pypi.result)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -118,7 +123,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk -v title="## $VERSION" '$0 == title {inside = 1; next} /^## / {inside = 0} inside' \
-            CHANGELOG.md > notes.md
+          python3 .github/release-notes.py "$VERSION" > notes.md
           gh release create "v$VERSION" dist/* --verify-tag --title "backup-guard $VERSION" \
             --notes-file notes.md

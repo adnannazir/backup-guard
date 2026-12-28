@@ -47,6 +47,14 @@ def find_tool(name: str) -> str:
     return path
 
 
+def part_of(extra: str) -> str:
+    """How to get a package that only some databases or settings need."""
+    return (
+        f"It comes with backup-guard[{extra}] and with backup-guard[all]: "
+        "https://github.com/adnannazir/backup-guard#install"
+    )
+
+
 def is_program(path: Path) -> bool:
     try:
         return path.is_file() and os.access(path, os.X_OK)

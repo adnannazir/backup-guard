@@ -82,6 +82,7 @@ from .manifest import (
 from .retention import PrunePlan, plan_prune, restore_failed
 from .sealed import add_facts, prepare, sealed_files
 from .secrets import mask
+from .tools import part_of
 from .verify import file_problem, verify_run
 from .wal import (
     INCOMING,
@@ -125,9 +126,7 @@ def connect(cfg: RemoteConfig):
         import boto3
         from botocore.config import Config as BotoConfig
     except ImportError as exc:
-        raise RemoteError(
-            "S3 storage needs the boto3 package: pip install 'backup-guard[s3]'"
-        ) from exc
+        raise RemoteError(f"S3 storage needs the boto3 package. {part_of('s3')}") from exc
     keys: dict[str, str] = {}
     for argument, name in (
         ("aws_access_key_id", cfg.access_key_env),

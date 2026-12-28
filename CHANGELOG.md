@@ -7,6 +7,10 @@ before.
 
 If you use `binlog` with MySQL, any version, update: see the first point under Fixed.
 
+This is the first release since 0.6.0, so it also brings what 0.6.1 to 0.9.0 added: a package and ready Docker
+images, copies of whole MySQL and MariaDB servers, incremental backups for PostgreSQL 17 and newer, and encrypted
+local backups. The [changelog](CHANGELOG.md) has all of it.
+
 ### Added
 
 - MySQL 5.5, 5.6 and 5.7 as source and as scratch server. Read [what they do not
@@ -109,7 +113,7 @@ back to one, set `full_every: null`, take a full backup and delete the increment
 
 ### Added
 
-- `pip install "backup-guard[all]"`: the package is on [PyPI](https://pypi.org/project/backup-guard/).
+- A package for `pip` and `pipx`, attached to each [release](https://github.com/adnannazir/backup-guard/releases).
 - Ready Docker images for x86-64 and ARM64, `ghcr.io/adnannazir/backup-guard`, with one tag for each
   version of PostgreSQL, MySQL and MariaDB, and one for Oracle.
 

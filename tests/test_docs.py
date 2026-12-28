@@ -1,6 +1,7 @@
 """The documentation has to keep up with the code."""
 
 import re
+import runpy
 from pathlib import Path
 
 import pytest
@@ -92,3 +93,32 @@ def test_every_image_is_released_and_documented():
 
 def test_the_version_has_notes():
     assert f"\n## {__version__}\n" in (ROOT / "CHANGELOG.md").read_text()
+
+
+def test_the_package_comes_from_the_release():
+    """Nobody should be sent to PyPI, where the name does not belong to this project."""
+    package = (
+        "https://github.com/adnannazir/backup-guard/releases/download/"
+        f"v{__version__}/backup_guard-{__version__}-py3-none-any.whl"
+    )
+    for path in [*DOCS, *ROOT.glob("src/**/*.py")]:
+        text = path.read_text()
+        commands = re.findall(r"pip(?:x|3)? install .*backup-guard.*", text)
+        assert not [c for c in commands if f"backup-guard[all] @ {package}" not in c], path.name
+        assert text.count("/releases/download/") == text.count(package), path.name
+    assert package in (ROOT / "README.md").read_text()
+
+
+def test_release_notes():
+    notes = runpy.run_path(str(ROOT / ".github/release-notes.py"))["notes"]
+    log = (
+        "# Changelog\n\n## 0.2.0\n\nTwo\nlines, [a](docs/a.md#b).\n\n- One\n  point.\n"
+        "- [Two](https://x.y)\n\n### Fixed\n\n- `x`\n\n\n## 0.1.0\n\nOld\n"
+    )
+    assert notes(log, "0.2.0") == (
+        "Two lines, [a](https://github.com/adnannazir/backup-guard/blob/v0.2.0/docs/a.md#b).\n\n"
+        "- One point.\n- [Two](https://x.y)\n\n### Fixed\n\n- `x`\n"
+    )
+    assert notes(log, "0.1.0") == "Old\n"
+    current = notes((ROOT / "CHANGELOG.md").read_text(), __version__)
+    assert "\n## " not in current and not re.search(r"\]\((?!https:)", current)

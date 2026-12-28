@@ -61,7 +61,7 @@ A standby works as a source, for dumps and for physical backups.
 | `encryption` | none | Encrypt the backups on this disk too. See the next table and [Encrypted backups](encryption.md) |
 | `pg_dump_args` | `[]` | Extra arguments for every `pg_dump`, e.g. `["--exclude-table-data=audit.*"]`. Arguments that would leave out all data or change the format are refused |
 
-`backup.encryption` needs the `encryption` extra (`pip install 'backup-guard[all]'`). **Without the secret key,
+`backup.encryption` needs the `encryption` extra, which is part of `backup-guard[all]`. **Without the secret key,
 nobody can read the backups.** [Read this first](encryption.md#if-the-secret-key-is-lost-the-backups-are-lost).
 
 | Key | Default | Meaning |
@@ -176,7 +176,7 @@ checks:
 
 ## `remote` (optional): off-site copies in S3 storage
 
-Needs the `s3` extra, and `encryption` for encrypted copies (`pip install 'backup-guard[all]'`).
+Needs the `s3` extra, and `encryption` for encrypted copies. `backup-guard[all]` has both.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
