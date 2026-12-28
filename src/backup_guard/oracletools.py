@@ -399,6 +399,8 @@ begin
 end;"""
 
 _JOB_GONE = (31623, 31626)  # it ended, or this session is not attached to it
+_NOT_OPENED = 31626
+_OPENINGS = 8
 
 
 def run_job(
@@ -427,9 +429,9 @@ def run_job(
     deadline = time.monotonic() + timeout if timeout else None
     conn.raw.action = job_name  # so that _stop() can find the session
     try:
-        started = conn.call(
+        started = _open(
+            conn,
             block,
-            {"handle": int, "problem": str},
             operation=operation,
             dump_name=dump_name,
             log_name=log_name,
@@ -445,6 +447,22 @@ def run_job(
         raise
     conn.raw.action = None  # an empty text would make the server hang up
     return read_text(conn, server.directory, log_name)
+
+
+def _open(conn: Connection, block: str, **binds: Any) -> dict[str, Any]:
+    """Start the job. Oracle may refuse to open one while another job, of anybody, starts or ends.
+
+    Then there is no job yet, and nothing is left of it, so it can be tried again.
+    """
+    for attempt in range(1, _OPENINGS + 1):
+        try:
+            return conn.call(block, {"handle": int, "problem": str}, **binds)
+        except OracleFailed as exc:
+            if exc.code != _NOT_OPENED or attempt == _OPENINGS:
+                raise
+            log.debug("Oracle did not open the job, trying again: %s", exc)
+            time.sleep(0.5 * attempt)
+    raise AssertionError("not reached")
 
 
 def _wait_for_end(

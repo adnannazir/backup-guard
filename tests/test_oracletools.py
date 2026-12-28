@@ -9,7 +9,7 @@ from backup_guard import oracle
 from backup_guard.config import Config
 from backup_guard.engine import engine_for
 from backup_guard.oracle import serious_errors
-from backup_guard.oracletools import JobLog, quote, target_endpoint
+from backup_guard.oracletools import JobLog, OracleFailed, _open, quote, target_endpoint
 from backup_guard.tools import ToolError
 
 # As Data Pump writes it, shortened.
@@ -165,3 +165,28 @@ def test_file_types(tmp_path):
     accounts = tmp_path / "globals.sql"
     accounts.write_text("-- some\n")
     assert engine.globals_problem(accounts) == "is not complete"
+
+
+class Refusing:
+    """A connection to a server that does not open the job at first."""
+
+    def __init__(self, *codes: int) -> None:
+        self.codes = list(codes)
+
+    def call(self, block, outs, **binds):
+        if self.codes:
+            code = self.codes.pop(0)
+            raise OracleFailed(f"ORA-{code}: job does not exist", code)
+        return {"handle": 7, "problem": None}
+
+
+def test_a_job_that_oracle_does_not_open_at_once(monkeypatch):
+    pauses = []
+    monkeypatch.setattr("backup_guard.oracletools.time.sleep", pauses.append)
+    assert _open(Refusing(31626, 31626), "begin null; end;")["handle"] == 7
+    assert pauses == [0.5, 1.0]
+    for codes, left in (([31626] * 11, 3), ([1031, 31626], 1)):  # not for ever, and not everything
+        conn = Refusing(*codes)
+        with pytest.raises(OracleFailed):
+            _open(conn, "begin null; end;")
+        assert len(conn.codes) == left

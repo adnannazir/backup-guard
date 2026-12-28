@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.1
+
+### Fixed
+
+- Oracle sometimes refuses to start an export or import with `ORA-31626: job does not exist`, when another Data
+  Pump job on the same server starts or ends in that moment. The backup failed then. Now backup-guard tries again.
+
+
 ## 0.10.0
 
 Backups of **MySQL 5.5, 5.6 and 5.7**, with restore tests and recovery to an exact moment. Configs work as

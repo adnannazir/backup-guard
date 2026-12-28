@@ -36,6 +36,7 @@ docker run -d --name "$net-s3" --network "$net" --network-alias s3 \
   -v "$PWD/demo/s3.demo.json:/etc/s3.json:ro" chrislusf/seaweedfs:latest \
   server -s3 -s3.config=/etc/s3.json -dir=/data >/dev/null
 
+result=0
 docker run --rm --network "$net" -v "$PWD:/src:ro" -w /tmp --user 0 --entrypoint sh \
   -e PYTHONPATH=/src/src -e PYTHONDONTWRITEBYTECODE=1 \
   -e BACKUP_GUARD_TEST_ORACLE_SOURCE="host=source service=$service user=system password=$password" \
@@ -47,4 +48,14 @@ docker run --rm --network "$net" -v "$PWD:/src:ro" -w /tmp --user 0 --entrypoint
       pytest pytest-xdist
     python3 /src/tests/oracle_servers.py
     exec python3 -m pytest -p no:cacheprovider -c /src/pyproject.toml --rootdir /src \
-      -n 2 --dist worksteal -rs --durations 5 /src/tests/test_oracle.py "$@"' sh "$@"
+      -n 2 --dist worksteal -rs --durations 5 /src/tests/test_oracle.py "$@"' sh "$@" || result=$?
+
+# A server that did not start, or did not survive, says why.
+for name in source scratch; do
+  if [ "$(docker inspect -f '{{.State.Running}}' "$net-$name")" != true ]; then
+    echo "The $name server is not running:"
+    docker inspect -f '{{json .State}}' "$net-$name"
+    docker logs --tail 40 "$net-$name"
+  fi
+done
+exit "$result"
