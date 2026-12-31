@@ -168,4 +168,12 @@ def engine_for(name: str | None) -> Engine:
         from .oracle import Oracle
 
         return Oracle()
+    if name == "sqlserver":
+        from .sqlserver import SQLServer
+
+        return SQLServer()
+    if name == "hana":
+        from .hana import Hana
+
+        return Hana()
     raise ToolError(f"this version of backup-guard does not know {name} backups")

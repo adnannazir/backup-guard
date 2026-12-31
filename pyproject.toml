@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "backup-guard"
 dynamic = ["version"]
-description = "PostgreSQL, MySQL, MariaDB and Oracle backups that prove they can be restored: restore tests, safe retention, encrypted S3 copies and alerts."
+description = "PostgreSQL, MySQL, MariaDB, Oracle, SQL Server and SAP HANA backups that prove they can be restored: restore tests, safe retention, encrypted S3 copies and alerts."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Adnan Nazir" }]
-keywords = ["postgresql", "mysql", "mariadb", "oracle", "backup", "pg_dump", "mysqldump", "datapump", "restore", "s3", "dba", "devops", "monitoring"]
+keywords = ["postgresql", "mysql", "mariadb", "oracle", "sql-server", "sap-hana", "backup", "pg_dump", "mysqldump", "datapump", "restore", "s3", "dba", "devops", "monitoring"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
@@ -39,7 +39,10 @@ s3 = ["boto3>=1.36"]
 encryption = ["pyrage>=1.2"]
 mysql = ["PyMySQL[rsa]>=1.1", "zstandard>=0.22; python_version < '3.14'"]
 oracle = ["oracledb>=3.0"]
-all = ["backup-guard[s3,encryption,mysql,oracle]"]
+sqlserver = ["python-tds>=1.15", "pyOpenSSL>=24.0"]
+# SAP's own package, under SAP's developer license, so it is not part of `all`.
+hana = ["hdbcli>=2.20"]
+all = ["backup-guard[s3,encryption,mysql,oracle,sqlserver]"]
 dev = ["backup-guard[all]", "pytest>=8", "pytest-xdist>=3", "ruff>=0.5"]
 
 [project.scripts]
@@ -66,6 +69,8 @@ markers = [
   "integration: starts real PostgreSQL servers (see tests/clusters.py)",
   "mysql: needs two MySQL or MariaDB servers (see tests/mysql_servers.py)",
   "oracle: needs two Oracle databases (see tests/oracle_servers.py)",
+  "sqlserver: needs two SQL Servers (see tests/sqlserver_servers.py)",
+  "hana: needs a SAP HANA system (see tests/hana_servers.py)",
 ]
 
 [tool.ruff]

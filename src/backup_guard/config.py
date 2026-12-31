@@ -70,23 +70,31 @@ _DEFAULTS = {
     "mysql": {"port": 3306, "user": "root"},
     "mariadb": {"port": 3306, "user": "root"},
     "oracle": {"port": 1521, "user": "system"},
+    "sqlserver": {"port": 1433, "user": "sa"},
+    "hana": {"port": 30013, "user": "SYSTEM"},
 }
+# These servers write their backups themselves, into a folder that backup-guard can see too.
+_SHARED_FOLDER = ("sqlserver", "hana")
 
 
 class SourceConfig(_Strict):
-    engine: Literal["postgresql", "mysql", "mariadb", "oracle"] = "postgresql"
+    engine: Literal["postgresql", "mysql", "mariadb", "oracle", "sqlserver", "hana"] = "postgresql"
     host: str = "localhost"
     port: int = Field(
-        default=5432, description="Default 3306 for MySQL and MariaDB, 1521 for Oracle."
+        default=5432,
+        description="Default 3306 for MySQL and MariaDB, 1521 for Oracle, 1433 for SQL Server, "
+        "30013 for SAP HANA.",
     )
     user: str = Field(
-        default="postgres", description="Default root for MySQL and MariaDB, system for Oracle."
+        default="postgres",
+        description="Default root for MySQL and MariaDB, system for Oracle, sa for SQL Server, "
+        "SYSTEM for SAP HANA.",
     )
     password_env: str | None = Field(
         default=None,
         description="Name of an environment variable holding the password. If unset, PGPASSWORD "
-        "or ~/.pgpass is used for PostgreSQL, MYSQL_PWD for MySQL and MariaDB, and ORACLE_PWD "
-        "for Oracle.",
+        "or ~/.pgpass is used for PostgreSQL, MYSQL_PWD for MySQL and MariaDB, ORACLE_PWD for "
+        "Oracle, MSSQL_PWD for SQL Server, and HANA_PWD for SAP HANA.",
     )
     sslmode: str | None = None
     ssl_ca: Path | None = Field(
@@ -100,6 +108,21 @@ class SourceConfig(_Strict):
         default="DATA_PUMP_DIR",
         pattern=r"^[A-Z0-9_$#]{1,128}$",
         description="Oracle: directory object on the server that exports pass through.",
+    )
+    server_dir: str | None = Field(
+        default=None,
+        description="SQL Server and SAP HANA: folder for backup files, as the server sees it.",
+    )
+    local_dir: Path | None = Field(
+        default=None,
+        description="The same folder as backup-guard sees it. Default: the same path.",
+    )
+    tenant_user: str | None = Field(
+        default=None, description="SAP HANA: user in the tenant databases. Default: user."
+    )
+    tenant_password_env: str | None = Field(
+        default=None,
+        description="SAP HANA: variable with the password of tenant_user. Default: password_env.",
     )
     databases: list[str] | Literal["all"] = "all"
     exclude: list[str] = Field(default_factory=lambda: ["template0", "template1"])
@@ -131,6 +154,20 @@ class SourceConfig(_Strict):
             raise ValueError("oracle needs a service, for example service: ORCLPDB1")
         if self.engine != "oracle" and self.service:
             raise ValueError("service is for Oracle only")
+        return self
+
+    @model_validator(mode="after")
+    def _folder_for_files(self) -> SourceConfig:
+        if self.engine in _SHARED_FOLDER:
+            if not self.server_dir:
+                raise ValueError(
+                    f"{self.engine} needs a server_dir, a folder that the server and backup-guard "
+                    "both see"
+                )
+        elif self.server_dir or self.local_dir:
+            raise ValueError("server_dir and local_dir are for SQL Server and SAP HANA")
+        if self.engine != "hana" and (self.tenant_user or self.tenant_password_env):
+            raise ValueError("tenant_user and tenant_password_env are for SAP HANA")
         return self
 
 
@@ -557,7 +594,8 @@ class Config(_Strict):
             raise ValueError("backup.pg_dump_args is for PostgreSQL")
         if not isinstance(backup.compress, int):
             raise ValueError("backup.compress has to be 0 to 9 for this engine")
-        if self.source.engine == "oracle" and (backup.mysqldump_args or backup.block_ddl):
+        mine = self.source.engine in ("mysql", "mariadb")
+        if not mine and (backup.mysqldump_args or backup.block_ddl):
             raise ValueError("backup.mysqldump_args and backup.block_ddl are for MySQL and MariaDB")
         return self
 
@@ -565,6 +603,10 @@ class Config(_Strict):
         engine, source = self.source.engine, self.source
         if engine == "oracle":
             raise ValueError("physical backups are not for Oracle")
+        if engine in _SHARED_FOLDER:
+            raise ValueError(
+                "physical is not for SQL Server and SAP HANA; their backups always are"
+            )
         if physical.wal:
             raise ValueError("physical.wal is for PostgreSQL; for this engine, see binlog")
         if physical.full_every:

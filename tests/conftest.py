@@ -14,7 +14,7 @@ from backup_guard.config import Config
 from backup_guard.crypto import generate_key, keyring
 from backup_guard.manifest import RUN_ID_FORMAT, Run
 
-from . import clusters, mysql_servers, oracle_servers
+from . import clusters, hana_servers, mysql_servers, oracle_servers, sqlserver_servers
 
 CONTENT = b"0123456789"
 
@@ -141,6 +141,8 @@ def pytest_collection_modifyitems(items):
         ("integration", clusters.why_not()),
         ("mysql", mysql_servers.why_not()),
         ("oracle", oracle_servers.why_not()),
+        ("sqlserver", sqlserver_servers.why_not()),
+        ("hana", hana_servers.why_not()),
     ):
         for item in items:
             if reason and marker in item.keywords:
