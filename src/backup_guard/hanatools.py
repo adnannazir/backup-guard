@@ -12,7 +12,7 @@ from typing import Any
 from .config import SourceConfig
 from .secrets import mask, register
 from .shared import SharedFolder, parse_target, shared_folder
-from .tools import ToolError, part_of, password_from
+from .tools import ToolError, password_from
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +44,11 @@ def _driver() -> Any:
     try:
         from hdbcli import dbapi
     except ImportError:
-        raise ToolError(f"SAP HANA needs SAP's hdbcli package. {part_of('hana')}") from None
+        raise ToolError(
+            "SAP HANA needs SAP's hdbcli package, which has its own license and is not part of "
+            "backup-guard[all]: https://github.com/adnannazir/backup-guard/blob/main/docs/hana.md"
+            "#installing-saps-driver"
+        ) from None
     return dbapi
 
 

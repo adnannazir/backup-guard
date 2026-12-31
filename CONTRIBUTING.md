@@ -50,8 +50,8 @@ tests/run-oracle.sh gvenzl/oracle-free:23-slim
 For databases of your own, set `BACKUP_GUARD_TEST_ORACLE_SOURCE` and `BACKUP_GUARD_TEST_ORACLE_SCRATCH`
 to `host=... service=... user=system password=...`.
 
-The tests for SQL Server and SAP HANA run in the same way. Their servers are free for testing only, so read the
-licenses that the scripts name first. SAP HANA needs about 10 GB of memory:
+The tests for SQL Server and SAP HANA run in the same way. Their servers come with licenses of their own, so read those
+that the scripts name first. SAP HANA needs about 10 GB of memory:
 
 ```bash
 ACCEPT_EULA=Y tests/run-sqlserver.sh 2019 2022
