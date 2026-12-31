@@ -1,0 +1,2 @@
+# The password of tenants that only exist while a test runs (tests/hana_servers.py)
+6fdd3644395556ac7c3292ec41b2e00e99b12b53:tests/hana_servers.py:generic-api-key:21
