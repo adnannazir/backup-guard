@@ -15,7 +15,7 @@ printf 'source: {engine: mysql, host: 127.0.0.1}\nbackup: {storage: %s/b}\n' "$p
 venv/bin/backup-guard -c c.yml doctor 2>&1 | grep -F 'backup-guard[mysql]'
 
 venv/bin/pip install -q --disable-pip-version-check "$package[all]"
-venv/bin/python -c 'import boto3, oracledb, psycopg, pymysql, pyrage'
+venv/bin/python -c 'import boto3, OpenSSL, oracledb, psycopg, pymysql, pyrage, pytds'
 # The files that are not code: the report needs its template.
 printf 'source: {host: 127.0.0.1}\nbackup: {storage: %s/b}\n' "$place" > c.yml
 mkdir -p b

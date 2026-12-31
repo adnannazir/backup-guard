@@ -1,7 +1,7 @@
 # Every image that is published. To build one of them here:
 #   docker buildx bake --load postgres-17
 # The version comes from the environment, and without it the tags have none:
-#   VERSION=0.10.1 docker buildx bake --print
+#   VERSION=0.11.0 docker buildx bake --print
 
 variable "VERSION" { default = "" }
 variable "REPOSITORY" { default = "ghcr.io/adnannazir/backup-guard" }
@@ -34,8 +34,8 @@ target "postgres" {
   matrix     = { version = ["14", "15", "16", "17", "18", "19"] }
   dockerfile = "Dockerfile"
   args       = { PG_MAJOR = version }
-  # The Oracle driver needs no programs, so any image would do.
-  tags       = tags(version == "19" ? ["postgres-19", "oracle", "latest"] : ["postgres-${version}"])
+  # The drivers for Oracle and SQL Server need no programs, so any image would do.
+  tags       = tags(version == "19" ? ["postgres-19", "oracle", "sqlserver", "latest"] : ["postgres-${version}"])
   labels     = labels("PostgreSQL ${version}", "MIT AND PostgreSQL")
 }
 

@@ -17,6 +17,7 @@ import pytest
 from backup_guard import hana
 from backup_guard.backup import run_backup
 from backup_guard.config import Config
+from backup_guard.crypto import open_file
 from backup_guard.engine import engine_for
 from backup_guard.hanatools import HanaFailed
 from backup_guard.manifest import Run, sha256_file
@@ -170,7 +171,10 @@ def test_backup_verify_restore(tmp_path, system, shop, backup):
     rows = dump["table_rows"]
     assert rows["APP.CUSTOMERS"] == rows["APP.Order. Lines ü"] == 900
     assert rows["APP.PARTS"] == 800 and rows["APP.SETTINGS"] == 1
-    assert set(rows) - set(dump["exact_counts"]) == {"APP.SETTINGS"}  # a row table
+    assert set(rows) - set(dump["exact_counts"]) == {
+        "APP.SETTINGS",  # a row table
+        "APP.EMPTY_ONE",  # not in memory
+    }
     assert dump["objects"]["view"] == 1 and dump["objects"]["sequence"] >= 1
     assert set(dump["parts"]) == {"databackup_0_1", "databackup_2_1"}
     # What is missing is noticed too, all in one restore.
@@ -185,7 +189,7 @@ def test_backup_verify_restore(tmp_path, system, shop, backup):
     assert "LOST" in found["tables"]["detail"]
     assert "800 rows, backup had exactly 801" in found["row counts"]["detail"]
     assert found["row counts"]["detail"].count("backup had") == 1
-    assert "4 exact" in found["row counts"]["detail"]
+    assert "2 exact" in found["row counts"]["detail"]
     assert "1 view instead of 2" in found[OBJECTS]["detail"]
     assert not copies(system) and not left_in(system)
 
@@ -196,7 +200,8 @@ def test_cli_full_cycle(tmp_path, system, shop):
     out = invoke(path, "run")
     assert "restored and checked" in out
     run = next((tmp_path / "backups").glob("*Z"))
-    text = (run / "globals.sql").read_text()
+    with open_file(next(run.glob("globals.sql*"))) as fh:
+        text = fh.read().decode()
     assert f"CREATE DATABASE {shop}" in text and "ALTER SYSTEM ALTER CONFIGURATION" in text
     for word in (system.endpoint.password, hana_servers.PASSWORD):
         assert not files_with(tmp_path / "backups", word.encode())
@@ -335,7 +340,24 @@ def test_the_rights_in_the_docs_are_enough(tmp_path, system, shop, monkeypatch):
         system.run(f"grant database backup operator to {user}")
         findings = engine_for("hana").source_findings(cfg)
         assert not [t for ok, t in findings if not ok and "every user" not in t], findings
-        good_backup(make_config(tmp_path, system, shop, source=source))
+        run = good_backup(make_config(tmp_path, system, shop, source=source))
+        system.run(f"revoke database backup operator from {user}")
+        # And those for the scratch system
+        target = replace(system.endpoint, user=user, password=hana_servers.PASSWORD)
+        findings = engine_for("hana").scratch_findings(system.endpoint, target)
+        assert sum("GRANT" in text for _, text in findings) == 2
+        system.run(f"grant database admin, inifile admin to {user}")
+        findings = engine_for("hana").scratch_findings(system.endpoint, target)
+        assert not [t for ok, t in findings if not ok and "every user" not in t], findings
+        monkeypatch.setenv("LESS_PW", hana_servers.PASSWORD)
+        less = {
+            "target": f"host={target.host} port={target.port} user={user}"
+            f" server_dir={target.server_dir} local_dir={target.local_dir}",
+            "password_env": "LESS_PW",
+        }
+        result = run_restore_test(make_config(tmp_path, system, shop, restore_test=less), run)
+        assert result["ok"], result
+        assert not copies(system)
     finally:
         system.run(f"drop user {user}")
 

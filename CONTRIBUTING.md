@@ -50,6 +50,16 @@ tests/run-oracle.sh gvenzl/oracle-free:23-slim
 For databases of your own, set `BACKUP_GUARD_TEST_ORACLE_SOURCE` and `BACKUP_GUARD_TEST_ORACLE_SCRATCH`
 to `host=... service=... user=system password=...`.
 
+The tests for SQL Server and SAP HANA run in the same way. Their servers are free for testing only, so read the
+licenses that the scripts name first. SAP HANA needs about 10 GB of memory:
+
+```bash
+ACCEPT_EULA=Y tests/run-sqlserver.sh 2019 2022
+AGREE_TO_SAP_LICENSE=yes tests/run-hana.sh
+```
+
+They do not run on GitHub, so run them before you change anything in `sqlserver*.py`, `hana*.py` or `shared.py`.
+
 With `BACKUP_GUARD_TEST_ENCRYPTED=1`, all of these run with encrypted backups. Tests that look into the files
 themselves are skipped then.
 

@@ -275,7 +275,7 @@ def test_a_copy_beside_the_original(tmp_path, source, scratch, shop, backup, nam
     assert source.contents(shop) == before
 
 
-def test_logins_come_back_with_their_users(tmp_path, source, scratch, small, names):
+def test_logins_come_back_with_their_users(tmp_path, source, scratch, small, names, plain_files):
     login, role = names("log'in"), names("role")
     source.run(
         f"create login [{login}] with password = '{sqlserver_servers.LOGIN_PASSWORD}',"

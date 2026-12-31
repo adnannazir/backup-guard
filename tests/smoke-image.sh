@@ -8,7 +8,7 @@ expected=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$(dirname "$0")/../src/backu
 run() { docker run --rm --platform "$platform" --network none "$@"; }
 
 run "$image" --version | grep -F "$expected"
-run --entrypoint python3 "$image" -c 'import backup_guard, boto3, oracledb, psycopg, pymysql, pyrage'
+run --entrypoint python3 "$image" -c 'import backup_guard, boto3, OpenSSL, oracledb, psycopg, pymysql, pyrage, pytds'
 [ "$(run --entrypoint id "$image" -u)" != 0 ] || { echo "it runs as root"; exit 1; }
 run --entrypoint sh "$image" -c 'touch /var/lib/backup-guard/backups/x'
 

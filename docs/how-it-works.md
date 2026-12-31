@@ -29,6 +29,8 @@ received and the [recovery test](point-in-time.md#how-it-is-checked) is due, tha
     shop.dump                  one pg_dump archive per database
     shop.sql.gz                or, for MySQL and MariaDB, one SQL file
     SHOP.dmp.gz                or, for Oracle, one Data Pump file per schema
+    Shop.bak                   or, for SQL Server, its own backup of each database
+    HDB.tar.gz                 or, for SAP HANA, the files of its backup of each tenant
   2026-12-15T021500Z/          a physical run
     manifest.json
     base.tar.gz  pg_wal.tar.gz  backup_manifest     an incremental one looks the same
@@ -87,6 +89,10 @@ checked with the server's identity, not its address. For each database:
 - your SQL checks return true
 
 Ownership and grants are not restored in the test, because the users do not exist there.
+
+For SQL Server and SAP HANA, the server also checks every page or table of the copy with its own means, and rows
+are exact for tables that nobody changed during the backup. More under
+[SQL Server](sqlserver.md#the-restore-test) and [SAP HANA](hana.md#the-restore-test).
 
 **Physical backups of PostgreSQL** are unpacked on the machine where backup-guard runs and started there. The copy
 gets a configuration of its own: no network, no WAL archiving, no replication, no preloaded

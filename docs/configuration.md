@@ -6,7 +6,7 @@ so a typo is caught by `backup-guard doctor` instead of being ignored.
 
 **Secrets never go in this file.** Every password is read from an environment variable that you
 name (`password_env`), or from the usual places: `PGPASSWORD` or `~/.pgpass` for PostgreSQL,
-`MYSQL_PWD` for MySQL and MariaDB, and `ORACLE_PWD` for Oracle. Any string value may also use
+`MYSQL_PWD` for MySQL and MariaDB, `ORACLE_PWD` for Oracle, `MSSQL_PWD` for SQL Server and `HANA_PWD` for SAP HANA. Any string value may also use
 `${VAR}` or `${VAR:-default}`.
 
 Durations use `s`, `m`, `h`, `d`, `w` and can be combined: `30m`, `1h30m`, `1d`, `1w`.
@@ -19,17 +19,20 @@ Working examples: [the demo](../demo/backup-guard.demo.yml),
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `engine` | `postgresql` | `postgresql`, `mysql`, `mariadb` or `oracle` |
+| `engine` | `postgresql` | `postgresql`, `mysql`, `mariadb`, `oracle`, `sqlserver` or `hana` |
 | `host` | `localhost` | Host name; or the socket folder for PostgreSQL, the socket file for MySQL and MariaDB |
-| `port` | `5432`, `3306` or `1521` | |
+| `port` | `5432`, `3306`, `1521`, `1433` or `30013` | For SAP HANA, the port of the system database |
 | `service` | none | Oracle, required: the service name of the pluggable database, such as `APPPDB` |
-| `user` | `postgres`, `root` or `system` | See "Rights for the backup user" in the README |
+| `user` | `postgres`, `root`, `system`, `sa` or `SYSTEM` | See "Rights for the backup user" in the README |
 | `password_env` | none | Name of the variable that holds the password |
-| `sslmode` | none | `disable`, `prefer`, `require`, `verify-ca` or `verify-full`, with the same meaning for all engines |
+| `sslmode` | none | `disable`, `prefer`, `require`, `verify-ca` or `verify-full`, with the same meaning for all engines. For SQL Server and SAP HANA, none means `require` |
 | `ssl_ca` | none | Certificate file of the authority to check the server's certificate with |
 | `maintenance_db` | `postgres` | PostgreSQL: database used to list the others |
 | `directory` | `DATA_PUMP_DIR` | Oracle: the directory object that exports pass through. See [Oracle Database](oracle.md#the-way-of-the-files) |
-| `databases` | `all` | `all`, or a list of names. For Oracle, these are schemas |
+| `server_dir` | none | SQL Server and SAP HANA, required: folder for backup files, as the server sees it. See [SQL Server](sqlserver.md#the-shared-folder) and [SAP HANA](hana.md#the-shared-folder) |
+| `local_dir` | `server_dir` | The same folder, as backup-guard sees it |
+| `tenant_user`, `tenant_password_env` | `user`, `password_env` | SAP HANA: the user in the tenants. See [SAP HANA](hana.md#the-backup-users) |
+| `databases` | `all` | `all`, or a list of names. For Oracle, these are schemas; for SAP HANA, tenants |
 | `exclude` | `[template0, template1]` | Skipped when `databases` is `all`. The system databases and schemas of the others are always skipped |
 
 `host` and `port` (for Oracle, also `service`) tell the backups of different servers apart when they share a folder or a
@@ -51,11 +54,11 @@ A standby works as a source, for dumps and for physical backups.
 | `require_mount` | none | Refuse to run when this folder is not a mounted file system, so an unmounted disk does not fill the system disk |
 | `compress` | `6` | `0` to `9` for gzip, or with `pg_dump` 16 and newer a method such as `zstd:3` or `lz4` |
 | `include_globals` | `true` | Also save users, roles and their rights in `globals.sql` |
-| `include_role_passwords` | `false` | Put password hashes in `globals.sql`. Needs a superuser for PostgreSQL. Not possible for Oracle 23 and newer |
+| `include_role_passwords` | `false` | Put password hashes in `globals.sql`. Needs a superuser for PostgreSQL. Not possible for Oracle 23 and newer. For SQL Server, those of logins. No effect for SAP HANA, whose backups hold them |
 | `count_rows_max` | `1000000` | Tables at or below this estimated size are counted on the server. For PostgreSQL, restore tests compare exactly these. For the others, all rows are counted in the dump itself, and this is a check that the dump has what the server has. `0` turns it off |
 | `reverify_every` | `7d` | `run` reads each kept backup again this often. `null` turns it off |
 | `timeout` | `1d` | A dump that runs longer is stopped, and the backup fails |
-| `lock_timeout` | `10m` | How long to wait for a table that someone else has locked. Not used for Oracle, whose exports do not wait for locks |
+| `lock_timeout` | `10m` | How long to wait for a table that someone else has locked. Not used for Oracle, whose exports do not wait for locks. For SQL Server and SAP HANA: how long to wait for another backup |
 | `mysqldump_args` | `[]` | Extra arguments for every `mysqldump` or `mariadb-dump`, e.g. `["--ignore-table=audit_log"]`. Only arguments that cannot spoil the backup are accepted; the error message lists them |
 | `block_ddl` | `false` | MySQL and MariaDB: `CREATE`, `ALTER` and `DROP` wait on the whole server while a database is dumped. See [MySQL and MariaDB](mysql.md#changes-to-tables-during-a-dump) |
 | `encryption` | none | Encrypt the backups on this disk too. See the next table and [Encrypted backups](encryption.md) |
@@ -74,7 +77,7 @@ nobody can read the backups.** [Read this first](encryption.md#if-the-secret-key
 ## `physical` (optional): copies of the whole server
 
 For PostgreSQL with `pg_basebackup`, for [MySQL and MariaDB](mysql.md#copies-of-the-whole-server) with their
-own ways. Not for Oracle.
+own ways. Not for Oracle, and not for SQL Server and SAP HANA, whose backups always are copies of this kind.
 
 Leave the section out to take none. `physical: {}` turns it on with the defaults.
 
@@ -161,7 +164,7 @@ no setting changes.
 | `checks` | `[]` | SQL checks, see below |
 
 The scratch server needs the extensions that your databases use, and a user who may create
-databases (an administrator [for MySQL and MariaDB](mysql.md#the-scratch-server); [for Oracle](oracle.md#the-scratch-server), see there). It holds a full copy of your data during the test, so protect it like the original.
+databases (an administrator [for MySQL and MariaDB](mysql.md#the-scratch-server); for [Oracle](oracle.md#the-scratch-server), [SQL Server](sqlserver.md#the-restore-test) and [SAP HANA](hana.md#the-restore-test), see there). It holds a full copy of your data during the test, so protect it like the original.
 
 Each check runs in the restored copy of `database`. It passes when the first column of the first
 row is true.

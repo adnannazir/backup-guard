@@ -90,6 +90,8 @@ and the plain one is deleted right after that:
 - A copy of a whole server until all of it is there. For MySQL and MariaDB, there is also the copy of the data
   directory in `physical.restore_test.work_dir`, until it is packed and has been started once.
 - For Oracle, the export in the directory object on the database server. See [Oracle](oracle.md#the-way-of-the-files).
+- For SQL Server and SAP HANA, the files in the [shared folder](sqlserver.md#the-shared-folder), also while one is
+  restored.
 
 **While WAL or a binary log is received**, its newest part: the one or two newest WAL files in `incoming/`
 (usually 16 MB each), or the `.part` file of the binary log (at most about 16 MB). Each is encrypted when it is

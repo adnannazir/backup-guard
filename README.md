@@ -1,12 +1,14 @@
 # backup-guard
 
-**PostgreSQL, MySQL, MariaDB and Oracle backups that prove they can be restored.**
+**PostgreSQL, MySQL, MariaDB, Oracle, SQL Server and SAP HANA backups that prove they can be restored.**
 
 [![CI](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/adnannazir/backup-guard/actions/workflows/ci.yml)
 ![PostgreSQL 14 to 19](https://img.shields.io/badge/PostgreSQL-14%20to%2019-336791)
 ![MySQL 5.5 to 26.10](https://img.shields.io/badge/MySQL-5.5%20to%2026.10-00758f)
 ![MariaDB 10.11 to 12.3](https://img.shields.io/badge/MariaDB-10.11%20to%2012.3-c0765a)
 ![Oracle Database 18c to 26ai](https://img.shields.io/badge/Oracle-18c%20to%2026ai-c74634)
+![SQL Server 2017 to 2025](https://img.shields.io/badge/SQL%20Server-2017%20to%202025-a91d22)
+![SAP HANA 2.0](https://img.shields.io/badge/SAP%20HANA-2.0-0070f2)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -66,7 +68,7 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 
 | | |
 | --- | --- |
-| **Database dumps** | One for each database, with the database's own program: `pg_dump`, `mysqldump`, `mariadb-dump` or, for the schemas of Oracle, Data Pump. Users and their rights are saved as well |
+| **Database dumps** | One for each database, with the database's own program: `pg_dump`, `mysqldump`, `mariadb-dump` or, for the schemas of Oracle, Data Pump. [SQL Server](https://github.com/adnannazir/backup-guard/blob/main/docs/sqlserver.md) and [SAP HANA](https://github.com/adnannazir/backup-guard/blob/main/docs/hana.md) make their own full backup of each database. Users and their rights are saved as well |
 | **Copies of the whole server** | For fast recovery of everything at once: `pg_basebackup` for PostgreSQL, the clone plugin for [MySQL](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md#copies-of-the-whole-server), `mariadb-backup` for MariaDB. With PostgreSQL 17 or newer, [most of them can hold only what has changed](https://github.com/adnannazir/backup-guard/blob/main/docs/incremental.md) |
 | **Recovery to an exact moment** | Receives the WAL of PostgreSQL, or the binary log of MySQL and MariaDB, all the time, and brings the server back as it was at any second since a backup. How: [PostgreSQL](https://github.com/adnannazir/backup-guard/blob/main/docs/point-in-time.md), [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql-point-in-time.md) |
 | **Verify** | SHA-256 of every file; each dump must be readable to its end, and so must each server copy; for PostgreSQL, every file has to match its own `backup_manifest`. Kept backups are read again every week |
@@ -78,7 +80,7 @@ docker compose -f docker-compose.yml -f docker-compose.offsite.yml up --build
 | **Alerts** | Email, Slack, JSON webhook, healthchecks.io-style ping |
 | **Monitoring** | Terminal status, HTML page, JSON, Prometheus metrics |
 
-Nothing is locked in: the files are ordinary `pg_dump` archives, SQL or Data Pump files packed with gzip,
+Nothing is locked in: the files are ordinary `pg_dump` archives, SQL or Data Pump files packed with gzip, backups that SQL Server or HANA made,
 tar files of server copies, inside age files if you encrypt them, so you can
 [restore by hand](https://github.com/adnannazir/backup-guard/blob/main/docs/restore.md#without-backup-guard) without this tool.
 
@@ -96,6 +98,8 @@ docker pull ghcr.io/adnannazir/backup-guard:postgres-17
 | MySQL | `mysql-5.7` ([for 5.5 and 5.6 too](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md#mysql-55-56-and-57)), `mysql-8.0`, `mysql-8.4`, `mysql-9.7`, `mysql-26.10` |
 | MariaDB | `mariadb-10.11`, `mariadb-11.4`, `mariadb-11.8`, `mariadb-12.3` |
 | Oracle | `oracle` |
+| SQL Server | `sqlserver` |
+| SAP HANA | none: [SAP's driver](https://github.com/adnannazir/backup-guard/blob/main/docs/hana.md#installing-saps-driver) has a license of its own, so install it with pip |
 
 With the config [below](#configuration) in `backup-guard.yml`:
 
@@ -107,18 +111,18 @@ docker run --rm -v ./backup-guard.yml:/etc/backup-guard/backup-guard.yml:ro \
 ```
 
 The images are for x86-64 and ARM64; `mysql-5.7` is for x86-64 only. To stay on one version of backup-guard, put it in front, like
-`0.10.1-postgres-17`. `latest` is the image for PostgreSQL 19.
+`0.11.0-postgres-17`. `latest` is the image for PostgreSQL 19.
 
-**pip.** Needs the client programs of your database on the PATH. For Oracle, none are needed:
+**pip.** Needs the client programs of your database on the PATH. For Oracle and SQL Server, none are needed:
 
 ```bash
-pipx install "backup-guard[all] @ https://github.com/adnannazir/backup-guard/releases/download/v0.10.1/backup_guard-0.10.1-py3-none-any.whl"
+pipx install "backup-guard[all] @ https://github.com/adnannazir/backup-guard/releases/download/v0.11.0/backup_guard-0.11.0-py3-none-any.whl"
 ```
 
 In a virtual environment, use `pip install` with the same address. The package comes from the
 [release](https://github.com/adnannazir/backup-guard/releases) here; it is not on PyPI.
 
-`[all]` brings support for MySQL, MariaDB and Oracle, S3 and encryption. Without it, you get PostgreSQL and
+`[all]` brings support for MySQL, MariaDB, Oracle and SQL Server, S3 and encryption. For SAP HANA, [add SAP's driver](https://github.com/adnannazir/backup-guard/blob/main/docs/hana.md#installing-saps-driver). Without it, you get PostgreSQL and
 local backups. Run it as an ordinary user such as `postgres`, not as root.
 
 `backup-guard doctor` checks the config, connections, rights, versions, disk and alert channels before
@@ -211,6 +215,25 @@ restore_test:
   password_env: SCRATCH_PASSWORD
 ```
 
+SQL Server and SAP HANA write their backups themselves, into a folder that both sides see:
+
+```yaml
+source:
+  engine: sqlserver                    # or hana
+  host: db.example.internal
+  user: backup_user
+  password_env: SOURCE_PASSWORD
+  server_dir: /var/opt/mssql/transfer  # what the server calls this folder
+  local_dir: /mnt/sql-transfer         # what backup-guard calls it
+
+backup:
+  storage: /var/backups/sqlserver
+
+restore_test:
+  target: host=scratch-db user=sa server_dir=/var/opt/mssql/transfer local_dir=/mnt/scratch-transfer
+  password_env: SCRATCH_PASSWORD
+```
+
 Every option is in [docs/configuration.md](https://github.com/adnannazir/backup-guard/blob/main/docs/configuration.md). One config is for one server; for
 more servers, use one config file each.
 
@@ -267,13 +290,14 @@ With less than that, MySQL would leave triggers, events or procedures out of the
 backup-guard checks the rights before each dump and stops with an error instead.
 
 For Oracle, the user needs the role `DATAPUMP_EXP_FULL_DATABASE` and a directory object for the files
-on their way. [The statements are here](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md#the-backup-user).
+on their way. [The statements are here](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md#the-backup-user), and here those
+for [SQL Server](https://github.com/adnannazir/backup-guard/blob/main/docs/sqlserver.md#the-backup-user) and [SAP HANA](https://github.com/adnannazir/backup-guard/blob/main/docs/hana.md#the-backup-users).
 
 ## Good to know
 
 - **What is lost in a disaster:** for PostgreSQL with `physical.wal`, and for MySQL and
-  MariaDB with `binlog`, usually less than a second. Without them, and for Oracle, everything since the
-  last backup. If you need more for Oracle, use RMAN.
+  MariaDB with `binlog`, usually less than a second. Without them, and for Oracle, SQL Server and SAP HANA,
+  everything since the last backup. If you need more for these, use RMAN, or log backups made with their own tools.
 - **For very large databases** there are better tools: [pgBackRest](https://pgbackrest.org),
   [Barman](https://pgbarman.org) and [WAL-G](https://github.com/wal-g/wal-g) for PostgreSQL work in
   parallel and copy only what has changed. backup-guard can still run beside them as an independent,
@@ -283,7 +307,9 @@ on their way. [The statements are here](https://github.com/adnannazir/backup-gua
   as well. The time of the last restore test tells you how long each of them takes. Oracle is backed up
   with dumps only; for more, use RMAN.
 - **MySQL and MariaDB** have [a few things to know](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md), for example about tables that are
-  not InnoDB, and FLOAT columns. There are [some for Oracle](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md#good-to-know).
+  not InnoDB, and FLOAT columns. There are some for
+  [Oracle](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md#good-to-know), [SQL Server](https://github.com/adnannazir/backup-guard/blob/main/docs/sqlserver.md#good-to-know) and
+  [SAP HANA](https://github.com/adnannazir/backup-guard/blob/main/docs/hana.md#other-backups-of-the-same-system).
 - **Passwords of database users** are left out of `globals.sql` unless you set `backup.include_role_passwords`.
   Set them again after rebuilding a server from dumps. Physical backups contain them.
 - **Local backups are not encrypted** unless you set `backup.encryption`. If you do, and lose the secret key,
@@ -294,6 +320,8 @@ on their way. [The statements are here](https://github.com/adnannazir/backup-gua
 - [Configuration](https://github.com/adnannazir/backup-guard/blob/main/docs/configuration.md): every option
 - [MySQL and MariaDB](https://github.com/adnannazir/backup-guard/blob/main/docs/mysql.md): versions, rights, the scratch server, limits
 - [Oracle Database](https://github.com/adnannazir/backup-guard/blob/main/docs/oracle.md): versions, rights, how the files travel, limits, RMAN
+- [SQL Server](https://github.com/adnannazir/backup-guard/blob/main/docs/sqlserver.md): the shared folder, rights, what a restore test proves, limits
+- [SAP HANA](https://github.com/adnannazir/backup-guard/blob/main/docs/hana.md): SAP's driver, the shared folder, rights, limits
 - [Incremental backups](https://github.com/adnannazir/backup-guard/blob/main/docs/incremental.md) of PostgreSQL 17 and newer
 - [Encrypted backups](https://github.com/adnannazir/backup-guard/blob/main/docs/encryption.md): keys, what stays readable, older backups
 - Recovery to an exact moment: [PostgreSQL](https://github.com/adnannazir/backup-guard/blob/main/docs/point-in-time.md),
@@ -306,7 +334,7 @@ on their way. [The statements are here](https://github.com/adnannazir/backup-gua
 
 ## Ideas for later
 
-- Recovery to an exact moment for Oracle
+- Recovery to an exact moment for Oracle, SQL Server and SAP HANA
 
 ## License
 

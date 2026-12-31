@@ -299,8 +299,8 @@ class Hana(Engine):
             info["settings"] = self._settings(conn, tenant)
         if info["settings"].get("encrypted"):
             log.warning(
-                "  %s: HANA encrypts its backups; without a copy of its root keys, this one "
-                "cannot be recovered on another system",
+                "  %s: HANA encrypts its backups. A new tenant does not have the keys for that, so "
+                "this one cannot be tested or restored here; use backup.encryption instead",
                 tenant,
             )
         return info
@@ -664,6 +664,10 @@ class Hana(Engine):
                 text = f"other tools make incremental or differential backups of {listed}"
                 found.append((False, f"{text}, which will build on those of backup-guard"))
         for name in names:
+            with source.connect() as conn:
+                if self._settings(conn, name.upper()):
+                    text = f"HANA encrypts the backups of {name}, so they cannot be restore-tested"
+                    found.append((False, f"{text}; use backup.encryption instead"))
             try:
                 with self._look_inside(source, tenant_name(name)) as inside:
                     found += _missing_rights(

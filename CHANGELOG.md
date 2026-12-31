@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.11.0
+
+Backups of **Microsoft SQL Server** and **SAP HANA**, with restore tests and restore commands. Configs work as before.
+
+### Added
+
+- `engine: sqlserver`: a full copy-only backup of each database, made by the server with checksums and checked again
+  right after. The restore test runs `DBCC CHECKDB` and compares tables, rows and objects. Logins and server roles are
+  saved too. Read [SQL Server](docs/sqlserver.md) first: both sides need a folder that they share. The Docker image is
+  `sqlserver`.
+- `engine: hana`: a complete data backup of each tenant. The restore test recovers it into a new tenant and has HANA
+  check the catalog and all tables. Read [SAP HANA](docs/hana.md) first, above all what this means for
+  [other backups of the same system](docs/hana.md#other-backups-of-the-same-system), and how to install SAP's driver,
+  which is not part of the package or the images.
+- `source.server_dir`, `source.local_dir`, `source.tenant_user` and `source.tenant_password_env` for these two.
+
+
 ## 0.10.1
 
 ### Fixed

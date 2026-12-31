@@ -1,7 +1,8 @@
 # Restoring
 
 This page shows PostgreSQL. The commands are the same for the others; what is different there is in
-[MySQL and MariaDB](mysql.md#restoring) and [Oracle Database](oracle.md#restoring).
+[MySQL and MariaDB](mysql.md#restoring), [Oracle Database](oracle.md#restoring),
+[SQL Server](sqlserver.md#restoring) and [SAP HANA](hana.md#restoring).
 
 Practise this once before you need it. Every command here creates something new: a database that
 does not exist yet, or a cluster in an empty folder. Nothing that exists is changed.
@@ -88,7 +89,7 @@ Repeat the last line for each database. `globals.sql` has no role passwords unle
 You need three things: access to the bucket, the secret key, and this tool on any machine.
 
 ```bash
-pip install "backup-guard[all] @ https://github.com/adnannazir/backup-guard/releases/download/v0.10.1/backup_guard-0.10.1-py3-none-any.whl"
+pip install "backup-guard[all] @ https://github.com/adnannazir/backup-guard/releases/download/v0.11.0/backup_guard-0.11.0-py3-none-any.whl"
 ```
 
 ```yaml

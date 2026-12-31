@@ -604,9 +604,7 @@ class Config(_Strict):
         if engine == "oracle":
             raise ValueError("physical backups are not for Oracle")
         if engine in _SHARED_FOLDER:
-            raise ValueError(
-                "physical is not for SQL Server and SAP HANA; their backups always are"
-            )
+            raise ValueError("physical is not for this engine: its backups are always like that")
         if physical.wal:
             raise ValueError("physical.wal is for PostgreSQL; for this engine, see binlog")
         if physical.full_every:
