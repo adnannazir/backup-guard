@@ -4,6 +4,10 @@
 
 Backups of **Microsoft SQL Server** and **SAP HANA**, with restore tests and restore commands. Configs work as before.
 
+0.10.1 was never released on its own, so this version also brings its fix for Oracle: when the server refuses to
+start an export or import with `ORA-31626`, because another Data Pump job starts or ends in that moment, backup-guard
+now tries again.
+
 ### Added
 
 - `engine: sqlserver`: a full copy-only backup of each database, made by the server with checksums and checked again
