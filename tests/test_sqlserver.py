@@ -14,6 +14,7 @@ import pytest
 from backup_guard import sqlserver
 from backup_guard.backup import run_backup
 from backup_guard.config import Config
+from backup_guard.crypto import open_file
 from backup_guard.engine import engine_for
 from backup_guard.manifest import Run, sha256_file
 from backup_guard.restore_test import RestoreTestError, run_restore_test
@@ -197,6 +198,12 @@ def proven(cfg, run=None):
     return result
 
 
+def logins_in(run) -> str:
+    """The text of the file, also when it is encrypted."""
+    with open_file(next(run.path.glob("globals.sql*"))) as fh:
+        return fh.read().decode()
+
+
 def failed_backup(cfg) -> str:
     run = run_backup(cfg)
     assert run.status == "failed"
@@ -275,7 +282,7 @@ def test_a_copy_beside_the_original(tmp_path, source, scratch, shop, backup, nam
     assert source.contents(shop) == before
 
 
-def test_logins_come_back_with_their_users(tmp_path, source, scratch, small, names, plain_files):
+def test_logins_come_back_with_their_users(tmp_path, source, scratch, small, names):
     login, role = names("log'in"), names("role")
     source.run(
         f"create login [{login}] with password = '{sqlserver_servers.LOGIN_PASSWORD}',"
@@ -297,7 +304,7 @@ def test_logins_come_back_with_their_users(tmp_path, source, scratch, small, nam
             backup={"include_globals": True, "include_role_passwords": True},
         )
         run = good_backup(cfg)
-        text = (run.path / "globals.sql").read_text()
+        text = logins_in(run)
         assert sqlserver_servers.LOGIN_PASSWORD not in text and " HASHED" in text
         out = invoke(write_config(tmp_path, cfg), "restore", "-d", small, "--to", scratch.dsn)
         assert "users without a login on this server: worker" in out
@@ -310,7 +317,7 @@ def test_logins_come_back_with_their_users(tmp_path, source, scratch, small, nam
             assert conn.one("select has_perms_by_name(null, null, 'ALTER TRACE')") == 0
         without = make_config(tmp_path, source, scratch, small, backup={"include_globals": True})
         time.sleep(1)
-        text = (good_backup(without).path / "globals.sql").read_text()
+        text = logins_in(good_backup(without))
         assert "HASHED" not in text and "DISABLE" in text
         scratch.drop(login)
         scratch.run(*text.split("\nGO\n"))
