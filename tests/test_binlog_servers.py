@@ -292,7 +292,8 @@ class Busy:
                     query(conn, "rollback" if rng.random() < 0.1 else "commit")
                     self.done += 1
                 except conn.Error as exc:
-                    if exc.args[0] not in (1213, 1205, 1020):
+                    # 1467 is how MariaDB reports a deadlock over the counter of an auto_increment.
+                    if exc.args[0] not in (1213, 1205, 1020, 1467):
                         self.errors.append(exc)
                         return
 
