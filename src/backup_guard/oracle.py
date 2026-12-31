@@ -468,7 +468,7 @@ class Oracle(Engine):
                     )[0][0]
                 )
             except OracleFailed as exc:  # the past is gone, or a policy hides it
-                log.debug("  %s cannot be counted: %s", name, exc)
+                log.warning("  %s.%s could not be counted for comparison: %s", schema, name, exc)
                 continue
             if there != rows[name]:
                 raise ToolError(f"the export has {rows[name]} rows of {name}, the server {there}")

@@ -20,6 +20,11 @@ now tries again.
   which is not part of the package or the images.
 - `source.server_dir`, `source.local_dir`, `source.tenant_user` and `source.tenant_password_env` for these two.
 
+### Changed
+
+- Oracle: when the server cannot count the rows of a table for the comparison with the export, the log now says so as
+  a warning. Until now, only the debug log did.
+
 
 ## 0.10.1
 

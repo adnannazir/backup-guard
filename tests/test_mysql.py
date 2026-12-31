@@ -603,6 +603,7 @@ def test_accounts_can_be_restored(tmp_path, source, scratch, shop, names, passwo
 # ----------------------------------------------------------------------------- limits and locks
 
 
+@pytest.mark.server_settings
 def test_application_timeouts_do_not_cut_a_backup_short(tmp_path, source, scratch, shop):
     variable, value = (
         ("max_statement_time", "0.001") if source.mariadb else ("max_execution_time", "1")

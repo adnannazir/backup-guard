@@ -68,6 +68,7 @@ testpaths = ["tests"]
 markers = [
   "integration: starts real PostgreSQL servers (see tests/clusters.py)",
   "mysql: needs two MySQL or MariaDB servers (see tests/mysql_servers.py)",
+  "server_settings: changes a setting of a whole server, so other tests wait",
   "oracle: needs two Oracle databases (see tests/oracle_servers.py)",
   "sqlserver: needs two SQL Servers (see tests/sqlserver_servers.py)",
   "hana: needs a SAP HANA system (see tests/hana_servers.py)",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -147,6 +148,21 @@ def pytest_collection_modifyitems(items):
         for item in items:
             if reason and marker in item.keywords:
                 item.add_marker(pytest.mark.skip(reason=reason))
+
+
+@pytest.fixture(autouse=True)
+def _others_wait(request, tmp_path_factory):
+    """While a test marked `server_settings` changes a MySQL server, no other test uses it.
+
+    The tests run in several processes at once, which share the two servers.
+    """
+    if "mysql" not in request.keywords:
+        yield
+        return
+    alone = "server_settings" in request.keywords
+    with (tmp_path_factory.getbasetemp().parent / "servers.lock").open("w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX if alone else fcntl.LOCK_SH)
+        yield
 
 
 @pytest.fixture(scope="session")
